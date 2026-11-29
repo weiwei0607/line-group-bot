@@ -10,7 +10,8 @@ import threading
 import logging
 from datetime import datetime, timedelta
 
-DB_PATH = os.environ.get("STATE_DB_PATH", "./data/bot_state.db")
+# 空字串（例如 workflow 裡沒設的 secret）也要退回預設路徑
+DB_PATH = os.environ.get("STATE_DB_PATH", "").strip() or "./data/bot_state.db"
 os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
 
 _write_lock = threading.RLock()  # 可重入：_maybe_cleanup() 會在持鎖時再取鎖
@@ -73,7 +74,7 @@ def kv_get(key: str, default=None):
     try:
         with _conn() as c:
             row = c.execute(
-                "SELECT value FROM kv WHERE key = ? AND (expires_at IS NULL OR expires_at > datetime('now'))",
+                "SELECT value FROM kv WHERE key = ? AND (expires_at IS NULL OR datetime(expires_at) > datetime('now'))",
                 (key,),
             ).fetchone()
             if row:
@@ -89,7 +90,8 @@ def kv_get(key: str, default=None):
 def kv_set(key: str, value, ttl_seconds: int | None = None):
     expires = None
     if ttl_seconds:
-        expires = (datetime.utcnow() + timedelta(seconds=ttl_seconds)).isoformat()
+        # 存成 SQLite datetime('now') 的格式（UTC、空白分隔）；isoformat 的 'T' 會讓字串比較當天永不過期
+        expires = (datetime.utcnow() + timedelta(seconds=ttl_seconds)).strftime("%Y-%m-%d %H:%M:%S")
     try:
         with _write_lock, _conn() as c:
             c.execute(
@@ -115,7 +117,7 @@ def kv_delete(key: str):
 def kv_cleanup():
     try:
         with _write_lock, _conn() as c:
-            c.execute("DELETE FROM kv WHERE expires_at IS NOT NULL AND expires_at <= datetime('now')")
+            c.execute("DELETE FROM kv WHERE expires_at IS NOT NULL AND datetime(expires_at) <= datetime('now')")
             c.commit()
     except sqlite3.Error as exc:
         logging.warning("state kv_cleanup error: %s", exc)
@@ -129,7 +131,7 @@ def _maybe_cleanup():
     try:
         with _write_lock, _conn() as c:
             # Expired KV
-            c.execute("DELETE FROM kv WHERE expires_at IS NOT NULL AND expires_at <= datetime('now')")
+            c.execute("DELETE FROM kv WHERE expires_at IS NOT NULL AND datetime(expires_at) <= datetime('now')")
             # Old rate_limit entries (window older than 7 days)
             cutoff = (datetime.utcnow() - timedelta(days=7)).isoformat()
             c.execute("DELETE FROM rate_limit WHERE window_start <= ?", (cutoff,))

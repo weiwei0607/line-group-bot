@@ -6,12 +6,14 @@ import os
 import sqlite3
 import threading
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
-DB_PATH = os.environ.get("TTS_DB_PATH", "./data/tts_store.db")
+# 空字串也要退回預設路徑
+DB_PATH = os.environ.get("TTS_DB_PATH", "").strip() or "./data/tts_store.db"
 os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
 
 _write_lock = threading.RLock()  # 可重入：_maybe_cleanup() 會在持鎖時再取鎖
+_TW_TZ = timezone(timedelta(hours=8))  # cron 的「今天」以台北為準（Render 主機是 UTC）
 
 
 def _conn():
@@ -125,7 +127,7 @@ def _maybe_cleanup():
 
 def cron_is_done(task_name: str, date_str: str | None = None) -> bool:
     if date_str is None:
-        date_str = datetime.now().strftime("%Y-%m-%d")
+        date_str = datetime.now(_TW_TZ).strftime("%Y-%m-%d")
     try:
         with _conn() as c:
             row = c.execute(
@@ -140,7 +142,7 @@ def cron_is_done(task_name: str, date_str: str | None = None) -> bool:
 
 def cron_mark_done(task_name: str, date_str: str | None = None) -> None:
     if date_str is None:
-        date_str = datetime.now().strftime("%Y-%m-%d")
+        date_str = datetime.now(_TW_TZ).strftime("%Y-%m-%d")
     try:
         with _write_lock, _conn() as c:
             c.execute(
@@ -157,22 +159,22 @@ def cron_mark_done(task_name: str, date_str: str | None = None) -> None:
 def cron_try_mark_done(task_name: str, date_str: str | None = None) -> bool:
     """Atomically check-and-set: returns True only if newly marked for this date."""
     if date_str is None:
-        date_str = datetime.now().strftime("%Y-%m-%d")
+        date_str = datetime.now(_TW_TZ).strftime("%Y-%m-%d")
     try:
         with _write_lock, _conn() as c:
-            row = c.execute(
-                "SELECT 1 FROM cron_log WHERE task_name = ? AND run_date = ?",
-                (task_name, date_str),
-            ).fetchone()
-            if row is not None:
-                return False
-            c.execute(
-                "INSERT INTO cron_log (task_name, run_date) VALUES (?, ?)",
+            # task_name 是主鍵（一個工作只有一列），所以要 upsert；
+            # 日期相同時 WHERE 不成立、不更新，rowcount 為 0 → 今天已標記過
+            cur = c.execute(
+                "INSERT INTO cron_log (task_name, run_date) VALUES (?, ?) "
+                "ON CONFLICT(task_name) DO UPDATE SET run_date=excluded.run_date, run_at=CURRENT_TIMESTAMP "
+                "WHERE cron_log.run_date IS NOT excluded.run_date",
                 (task_name, date_str),
             )
+            marked = cur.rowcount == 1
             c.commit()
-            _maybe_cleanup()
-            return True
+            if marked:
+                _maybe_cleanup()
+            return marked
     except sqlite3.Error as exc:
         logging.warning("cron_try_mark_done error: %s", exc)
         return False
@@ -214,7 +216,7 @@ def kv_get(key: str, default=None):
     try:
         with _conn() as c:
             row = c.execute(
-                "SELECT value FROM kv WHERE key = ? AND (expires_at IS NULL OR expires_at > datetime('now'))",
+                "SELECT value FROM kv WHERE key = ? AND (expires_at IS NULL OR datetime(expires_at) > datetime('now'))",
                 (key,),
             ).fetchone()
             if row:
@@ -232,7 +234,8 @@ def kv_set(key: str, value, ttl_seconds: int | None = None):
     import json
     expires = None
     if ttl_seconds:
-        expires = (datetime.now() + timedelta(seconds=ttl_seconds)).isoformat()
+        # UTC＋SQLite datetime('now') 的格式，才能和查詢端正確比較
+        expires = (datetime.utcnow() + timedelta(seconds=ttl_seconds)).strftime("%Y-%m-%d %H:%M:%S")
     try:
         with _write_lock, _conn() as c:
             c.execute(
