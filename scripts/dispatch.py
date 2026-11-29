@@ -227,7 +227,8 @@ _DATE = r'\d{1,4}[/\-.]\d{1,2}(?:[/\-.]\d{1,2})?'
 
 _SIMPLE_HANDLERS = [
     (_whole(r'今日\s*(?:' + _SIGNS + r')座?(?:運勢)?'), _cmd_horoscope),
-    (_whole(r'(?:今日)?運勢'), _cmd_horoscope),
+    # 「今日運勢」維持原本的寫法（一次 LLM 呼叫）；依星座查的走上面那條「今日X座」
+    (_whole(r'(?:今日)?運勢'), _cmd_fortune),
     (_whole(r'占卜'), _cmd_fortune),
     # 只收原本那四種說法；「誰買？」「誰請？」是家人平常聊天會講的話，不能跳出來抽人
     (_whole(r'(?:今天)?誰請客|(?:今天)?誰買單|今天誰請|今天誰買'), _cmd_who_pays),

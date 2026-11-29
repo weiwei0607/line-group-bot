@@ -83,6 +83,7 @@ class TestKeywordsNotStolen(DispatchBase):
             "電影台詞": "fetch_movie_quote", "動漫語錄": "fetch_anime_quote",
             "川普語錄": "fetch_trump_quote", "抽題目": "fetch_trivia",
             "占卜": "handle_fortune",
+            "今日運勢": "handle_fortune", "運勢": "handle_fortune",
         }
         for t, fn in cases.items():
             for m in self.mocks.values():
@@ -126,7 +127,7 @@ class TestShadowing(DispatchBase):
 # ── 3. 星座運勢 ────────────────────────────────────────
 class TestHoroscopeRouting(DispatchBase):
     def test_today_sign_routes_to_horoscope(self):
-        for t in ("今日天蠍", "今日天蠍座", "今日魔羯", "今日摩羯座運勢", "今日運勢", "運勢"):
+        for t in ("今日天蠍", "今日天蠍座", "今日魔羯", "今日摩羯座運勢"):
             self.mocks["fetch_horoscope"].reset_mock()
             self.assertEqual(dispatch.try_dispatch(t), ("fetch_horoscope", None), t)
             self.mocks["fetch_horoscope"].assert_called_once_with(t)
