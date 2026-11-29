@@ -367,9 +367,9 @@ def _append_log(member: str, text: str) -> bool:
         wait = APPEND_RETRY_WAITS[attempt]
         logger.warning("memory_store: append chat log failed (%s), retry in %ss", detail, wait)
         time.sleep(wait)
-    # 把內容留在 log 裡，至少還能從主機 log 補回來
-    logger.error("memory_store: chat line NOT saved to sheet (%s): %s：%s",
-                 detail, member, str(text)[:MSG_CLIP])
+    # 只記是誰、多長；聊天內容不進主機 log
+    logger.error("memory_store: chat line NOT saved to sheet (%s): %s, %d chars",
+                 detail, member, len(str(text)))
     try:
         from utils import alert_once
         alert_once("memory_append", f"聊天原文寫入 Sheet 失敗，這段時間的訊息沒有被記錄：{detail}")

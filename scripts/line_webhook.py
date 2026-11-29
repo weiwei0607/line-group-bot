@@ -592,8 +592,9 @@ def _start_scheduler():
             try:
                 from goal_reminder import main as goal_reminder_main
                 goal_reminder_main()
-            except Exception as e:
-                send_telegram_alert(f"十日目標提醒失敗：{e}")
+            except (Exception, SystemExit) as e:
+                # goal_reminder 失敗時用 sys.exit(1) 結束；SystemExit 不是 Exception 的子類
+                send_telegram_alert(f"十日目標提醒失敗：{type(e).__name__} {e}")
 
         scheduler.add_job(_goal_reminder, CronTrigger(hour=21, minute=0, timezone=tz), misfire_grace_time=3600, max_instances=1, coalesce=True)
 

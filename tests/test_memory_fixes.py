@@ -130,7 +130,8 @@ class AppendTests(unittest.TestCase):
             req = self._run([Resp(429)] * 4)
         self.assertEqual(req.call_count, 4)
         self.assertEqual(self.sleeps, [5, 15, 30])
-        self.assertTrue(any("今天吃什麼" in line for line in cm.output))
+        self.assertTrue(any("NOT saved" in line for line in cm.output))
+        self.assertFalse(any("今天吃什麼" in line for line in cm.output))  # 聊天內容不進 log
         self.assertEqual(len(self.alerts), 1)
         self.assertIn("429", self.alerts[0])
         self.assertNotIn("今天吃什麼", self.alerts[0])  # 告警不帶聊天內容
