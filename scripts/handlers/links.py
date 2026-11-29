@@ -115,7 +115,7 @@ def extract_urls(text: str) -> list[str]:
         # 「(https://…)」這種包在括號裡的，結尾多出來的 ) 不是網址的一部分
         while url.endswith(")") and url.count(")") > url.count("("):
             url = url[:-1].rstrip(".,;:!?'")
-        if re.match(r"https?://[A-Za-z0-9\[]", url):
+        if re.match(r"https?://[A-Za-z0-9]", url):
             found.append(url)
     return list(dict.fromkeys(found))
 
@@ -269,8 +269,8 @@ def search_links(keyword: str) -> list[dict]:
 # commands.py 裡「開頭比對」的指令。這些訊息帶網址時要留給後面的指令處理，不能被自動存連結搶走。
 # commands.py 新增可帶網址參數的開頭指令時，這裡要一起加。
 _COMMAND_PREFIX_RE = re.compile(
-    r"^(?:!|記事|筆記|找記事|搜尋記事|記事搜尋|刪除記事|連結庫|找連結|搜尋連結"
-    r"|設目標|打卡|完成\s|完成待辦|幫我想目標|提醒(?:我|\s)|叫我|翻\s|摘要|寶可夢|BMI|消耗熱量"
+    r"^(?:!(?:設|查|測試|groupid)|記事|筆記|找記事|搜尋記事|記事搜尋|刪除記事|連結庫|找連結|搜尋連結"
+    r"|設目標|打卡|完成\s|完成待辦|幫我想目標|提醒(?:我|\s)|翻\s|摘要|寶可夢|BMI|消耗熱量"
     r"|QR\s|找影片\s|改寫\s|配對星座|投票\s|答\s)",
     re.IGNORECASE,
 )

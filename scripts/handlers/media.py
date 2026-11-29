@@ -37,10 +37,19 @@ def handle_audio(event, configuration):
     reply_text(reply_token, "🎵 辨識中，請稍候...")
 
     def _run():
-        from api_helpers import shazam_identify
-        from commands import _push_messages
-        result = shazam_identify(audio_bytes)
-        _push_messages([{"type": "text", "text": result}])
+        # 背景執行緒的例外沒人接，不處理的話使用者只會看到「辨識中」就沒下文
+        try:
+            from commands import _push_messages
+            from api_helpers import shazam_identify
+            result = shazam_identify(audio_bytes)
+            _push_messages([{"type": "text", "text": result}])
+        except Exception as exc:
+            logging.warning("shazam thread failed: %s", type(exc).__name__)
+            try:
+                from commands import _push_messages
+                _push_messages([{"type": "text", "text": "🎵 辨識失敗，請稍後再試 😢"}])
+            except Exception as exc2:
+                logging.warning("shazam error push failed: %s", type(exc2).__name__)
 
     threading.Thread(target=_run, daemon=True).start()
 
@@ -51,9 +60,14 @@ def handle_image(event, configuration):
     reply_token = event.reply_token
     user_id = event.source.user_id if hasattr(event.source, "user_id") else None
 
-    from state import rate_limit_check
-    if user_id and not rate_limit_check(user_id, max_requests=10, window_seconds=60):
-        reply_text(reply_token, "⏳ 圖片發太快了，請稍後再試 👋")
+    # 圖片用自己的計數 key：不跟文字訊息的限流（commands.py，30 則/60 秒）共用
+    from state import rate_limit_check, kv_get, kv_set
+    if user_id and not rate_limit_check(f"img:{user_id}", max_requests=10, window_seconds=60):
+        # 一次貼一整本相簿時，同一個視窗只提醒一次，其餘靜默略過
+        warned_key = f"img_rate_warned:{user_id}"
+        if not kv_get(warned_key):
+            kv_set(warned_key, True, ttl_seconds=60)
+            reply_text(reply_token, "⏳ 圖片發太快了，請稍後再試 👋")
         return
 
     img_bytes = _download_content(event.message.id)

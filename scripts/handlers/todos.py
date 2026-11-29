@@ -36,26 +36,27 @@ _TIME_EXPR = r'(?:今晚|今天晚上|晚上|早上|上午|下午|中午|凌晨|
 def _extract_reminder(text: str) -> tuple | None:
     """Parse reminder text, supporting with or without spaces."""
     # Pattern 1: 提醒我 明天 交報告 / 提醒我明天交報告
-    m = re.match(r'^提醒我\s*(今天|明天|後天|明日)\s*(.*)', text)
+    # re.DOTALL：提醒內容可以有多行，不加的話只會留下第一行
+    m = re.match(r'^提醒我\s*(今天|明天|後天|明日)\s*(.*)', text, re.DOTALL)
     if m:
         return (None, m.group(1), m.group(2).strip())
-    m = re.match(r'^提醒我\s*(\d{1,2}[/月]\d{1,2}日?)\s*(.*)', text)
+    m = re.match(r'^提醒我\s*(\d{1,2}[/月]\d{1,2}日?)\s*(.*)', text, re.DOTALL)
     if m:
         return (None, m.group(1), m.group(2).strip())
     # Pattern 1b: 提醒我 晚上九點半 做事 → 今天
-    m = re.match(rf'^提醒我\s*({_TIME_EXPR})\s*(.*)', text)
+    m = re.match(rf'^提醒我\s*({_TIME_EXPR})\s*(.*)', text, re.DOTALL)
     if m:
         content = f"{m.group(1)} {m.group(2)}".strip()
         return (None, "今天", content)
     # Pattern 2: 提醒 太后 明天 交報告 / 提醒太后明天交報告
-    m = re.match(r'^提醒\s*(\S+?)\s*(今天|明天|後天|明日)\s*(.*)', text)
+    m = re.match(r'^提醒\s*(\S+?)\s*(今天|明天|後天|明日)\s*(.*)', text, re.DOTALL)
     if m:
         return (m.group(1), m.group(2), m.group(3).strip())
-    m = re.match(r'^提醒\s*(\S+?)\s*(\d{1,2}[/月]\d{1,2}日?)\s*(.*)', text)
+    m = re.match(r'^提醒\s*(\S+?)\s*(\d{1,2}[/月]\d{1,2}日?)\s*(.*)', text, re.DOTALL)
     if m:
         return (m.group(1), m.group(2), m.group(3).strip())
     # Pattern 2b: 提醒 爸爸 晚上九點半 做事 → 今天
-    m = re.match(rf'^提醒\s*(\S+?)\s*({_TIME_EXPR})\s*(.*)', text)
+    m = re.match(rf'^提醒\s*(\S+?)\s*({_TIME_EXPR})\s*(.*)', text, re.DOTALL)
     if m:
         content = f"{m.group(2)} {m.group(3)}".strip()
         return (m.group(1), "今天", content)
@@ -103,6 +104,17 @@ def handle_complete_todo(member: str, text: str) -> str | None:
     if not content:
         return None
     result = complete_todo_by_content(member, content)
+    if not result and member:
+        # 「提醒 爸爸 明天 交報告」：對象不是任何人的暱稱時，沒有人的待辦清單裡有這筆。
+        # 讓記下這筆的人也能完成它（只找自己幫別人記的，不會動到其他成員自己的待辦）。
+        mine = next(
+            (t for t in get_todos(status="待辦")
+             if t.get("created_by") == member and t.get("member") != member
+             and (content in t["content"] or t["content"] in content)),
+            None,
+        )
+        if mine:
+            result = complete_todo_by_content(mine["member"], mine["content"])
     if result:
         return f"✅ 完成！「{result['content']}」從待辦清單移除 🎉"
     return f"找不到「{content}」在你的待辦裡"
