@@ -104,7 +104,7 @@ def call_groq(prompt: str, max_tokens: int = 800, system: str | None = None,
         "reasoning_effort": "low",
     }
     t0 = _time.time() if budget is not None else 0.0
-    last_net_exc = None
+    pending_alert = None  # 第一次失敗的告警；若因預算不足沒重試，就在放棄時發
     for attempt in range(2):
         attempt_timeout = timeout
         if budget is not None:
@@ -112,8 +112,8 @@ def call_groq(prompt: str, max_tokens: int = 800, system: str | None = None,
             remaining = budget - (_time.time() - t0)
             if attempt > 0 and remaining < _GROQ_MIN_ATTEMPT:
                 logging.warning("call_groq: budget %ss exhausted, skip retry", budget)
-                if last_net_exc:
-                    alert_once("groq_net", f"Groq 連不上：{last_net_exc}")
+                if pending_alert:
+                    alert_once(*pending_alert)
                 return None
             attempt_timeout = max(1, min(timeout, remaining))
         try:
@@ -125,11 +125,11 @@ def call_groq(prompt: str, max_tokens: int = 800, system: str | None = None,
             )
         except (requests.Timeout, requests.ConnectionError) as exc:
             # 例外字串可能帶完整 URL，只記類別名稱
-            last_net_exc = type(exc).__name__
-            logging.warning("call_groq attempt %s network error: %s", attempt + 1, last_net_exc)
+            pending_alert = ("groq_net", f"Groq 連不上：{type(exc).__name__}")
+            logging.warning("call_groq attempt %s network error: %s", attempt + 1, type(exc).__name__)
             if attempt == 0:
                 continue
-            alert_once("groq_net", f"Groq 連不上：{last_net_exc}")
+            alert_once(*pending_alert)
             return None
         except Exception as exc:
             logging.warning("call_groq unexpected %s", type(exc).__name__)
@@ -139,6 +139,7 @@ def call_groq(prompt: str, max_tokens: int = 800, system: str | None = None,
             raw = (resp.text or "")[:200]
             logging.warning("call_groq HTTP %s: %s", resp.status_code, raw)
             if resp.status_code >= 500 and attempt == 0:
+                pending_alert = (f"groq_{resp.status_code}", f"Groq HTTP {resp.status_code}：{raw}")
                 continue
             if resp.status_code != 429:
                 alert_once(f"groq_{resp.status_code}", f"Groq HTTP {resp.status_code}：{raw}")

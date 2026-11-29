@@ -4,6 +4,7 @@
 """
 
 import os
+import sys
 import random
 from datetime import datetime, timezone, timedelta
 from goal_tracker import get_last_activity, TW_TZ, _now
@@ -42,16 +43,27 @@ def main():
         print(f"Not silent enough ({hours_since:.1f}h < {SILENCE_HOURS}h), skipping")
         return
 
+    # 同一段沉默只提醒一次：last_activity 沒變就代表上次提醒後還是沒人說話
+    last_key = last.strftime("%Y-%m-%d %H:%M:%S")
+    if get_setting("silence_nudged_for") == last_key:
+        print(f"Already nudged for the silence since {last_key}, skipping")
+        return
+
     msg = call_gemini(
         "你是一個活潑的朋友群 LINE 機器人，群組已經很久沒人說話了。"
         "請發一則有趣的訊息活化氣氛，台灣年輕人語氣，"
         "可以是話題、問題、或有趣事實，不超過 3 句。"
     ) or random.choice(FALLBACK_MESSAGES)
 
-    send_line_message(msg)
+    if send_line_message(msg) is False:
+        # 不寫 last_run，修好後同一天還能重跑
+        print(f"Silence breaker: LINE push failed after {hours_since:.1f}h of silence")
+        sys.exit(1)
     print(f"Sent silence breaker after {hours_since:.1f}h of silence")
 
-
+    set_setting("silence_nudged_for", last_key)
     set_setting("silence_check_last_run", today)
+
+
 if __name__ == "__main__":
     main()

@@ -17,7 +17,16 @@ r = requests.post("https://oauth2.googleapis.com/token", data={
     "refresh_token": os.environ["GOOGLE_REFRESH_TOKEN"],
     "grant_type": "refresh_token",
 }, timeout=10)
-token = r.json()["access_token"]
+try:
+    token_data = r.json()
+except ValueError:
+    token_data = {}
+token = token_data.get("access_token") if isinstance(token_data, dict) else None
+if not r.ok or not token:
+    print(f"❌ Google 授權失敗 (HTTP {r.status_code}): "
+          f"{token_data.get('error', '')} {token_data.get('error_description', '')}".rstrip())
+    print("   請確認 GOOGLE_REFRESH_TOKEN 是否過期或被撤銷")
+    sys.exit(1)
 SHEET_ID = os.environ["GOAL_SHEET_ID"]
 
 TW_TZ = timezone(timedelta(hours=8))
@@ -38,6 +47,7 @@ print(f"📅 目前週期: {current_cycle} (今天 {now.strftime('%Y-%m-%d')})")
 print("\n🎯 『目標』工作表內容：")
 url = f"https://sheets.googleapis.com/v4/spreadsheets/{SHEET_ID}/values/目標!A:D?access_token={token}"
 rows = requests.get(url, timeout=10).json().get("values", [])
+current_goals = []
 if len(rows) <= 1:
     print("   (空的！沒有任何目標記錄)")
 else:

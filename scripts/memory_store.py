@@ -6,7 +6,7 @@
   Render 免費方案的磁碟是暫時的，每次部署、重啟、休眠喚醒都會清空，所以記憶會不見。
 
 做法：
-  - 原文：沿用 goal_tracker.log_chat_message 寫進 Google Sheet「聊天記錄」分頁（本來就有、持久）。
+  - 原文：寫進 Google Sheet「聊天記錄」分頁（本來就有、持久；格式與 goal_tracker.log_chat_message 相同）。
   - 摘要：Google Sheet「對話摘要」分頁，一列：scope | summary | watermark | updated_at
       watermark = 已被濃縮進 summary 的「聊天記錄」最後一列（列號，含表頭，所以最小是 1）。
   - 注入 context = 摘要 + watermark 之後的原文（最近 N 則）。
@@ -36,6 +36,7 @@ KEEP_RECENT = int(os.environ.get("MEMORY_KEEP_RECENT", "10") or 10)
 CHECK_EVERY = 5            # 每 N 則訊息檢查一次要不要 compact
 MAX_TAIL_READ = 400        # 一次最多讀幾列原文
 MAX_BATCH_ROWS = 150       # 一次最多濃縮幾列
+MAX_BATCHES_PER_CALL = 3   # 積壓超過 MAX_TAIL_READ 時，同一次 compact 最多連跑幾批
 MAX_BATCH_CHARS = 5500     # 送 LLM 的原文上限（utils.sanitize_input 會在 8000 字截斷）
 MSG_CLIP = 200             # 單則訊息上限字數
 MAX_SUMMARY_CHARS = 1500
@@ -43,6 +44,10 @@ CONTEXT_TAIL_LINES = 40    # 注入 context 的原文上限
 BOOTSTRAP_ROWS = 200       # 第一次啟用時，只濃縮最近這麼多列，更舊的留在 Sheet 不動
 STATE_TTL = 300
 FAIL_ALERT_AFTER = 3
+# 原文寫入遇到 429/5xx 的重試間隔（秒）。Sheets 額度以分鐘計，1、2 秒的重試等不到額度恢復；
+# 這段跑在背景 thread，等久一點不影響回覆。
+APPEND_RETRY_WAITS = (5, 15, 30)
+RETRYABLE_STATUS = (429, 500, 502, 503, 504)
 
 _cache = {"state": None, "ts": 0.0}
 _cache_lock = threading.Lock()
@@ -52,6 +57,7 @@ _counter = {"n": 0, "fails": 0}
 
 class SheetsError(RuntimeError):
     """Sheets API 失敗，訊息帶原始回應。"""
+    status = None  # HTTP 狀態碼（不是 HTTP 層的錯誤就是 None）
 
 
 # ─── Sheets low-level（會檢查 HTTP 狀態，不像 goal_tracker 的 helper 會吞錯） ──
@@ -69,7 +75,9 @@ def _request(method: str, url: str, **kw):
         headers["Content-Type"] = "application/json"
     resp = requests.request(method, url, headers=headers, timeout=10, **kw)
     if not resp.ok:
-        raise SheetsError(f"HTTP {resp.status_code}: {resp.text[:300]}")
+        exc = SheetsError(f"HTTP {resp.status_code}: {resp.text[:300]}")
+        exc.status = resp.status_code
+        raise exc
     return resp.json()
 
 
@@ -170,15 +178,35 @@ def reset_cache() -> None:
         _cache["state"], _cache["ts"] = None, 0.0
 
 
-def fetch_tail(watermark: int, limit: int = MAX_TAIL_READ) -> list:
-    """watermark 之後的原文，回傳 [(member, message), ...]"""
+def _fetch_rows(watermark: int, limit: int = MAX_TAIL_READ):
+    """
+    watermark 之後的原文，連同 Sheet 列號。
+    回傳 ([(row_no, member, message), ...], 實際讀到幾列)。
+    訊息欄是空的列不會出現在清單裡，但仍佔一個列號（watermark 是列號，不能用筆數去推）。
+    """
     start = watermark + 1
     rows = _values_get(f"{LOG_TAB}!A{start}:C{start + limit - 1}")
     out = []
-    for r in rows:
+    for i, r in enumerate(rows):
         if len(r) >= 3:
-            out.append((r[1], r[2]))
-    return out
+            out.append((start + i, r[1], r[2]))
+    return out, len(rows)
+
+
+def fetch_tail(watermark: int, limit: int = MAX_TAIL_READ) -> list:
+    """watermark 之後的原文，回傳 [(member, message), ...]"""
+    return [(n, m) for _, n, m in _fetch_rows(watermark, limit)[0]]
+
+
+def _fetch_recent(watermark: int, want: int = CONTEXT_TAIL_LINES) -> list:
+    """watermark 之後「最新」的 want 則原文，回傳 [(member, message), ...]"""
+    rows, n_read = _fetch_rows(watermark)
+    if n_read >= MAX_TAIL_READ:
+        # 一次讀滿＝後面可能還有；這批的最後幾列不是最新的，改從整張表的尾端讀
+        total = len(_values_get(f"{LOG_TAB}!A:A"))  # 含表頭
+        start = max(watermark + 1, total - want + 1)
+        rows, _ = _fetch_rows(start - 1)
+    return [(n, m) for _, n, m in rows[-want:]]
 
 
 # ─── Read path：給 handle_mention 用 ──────────────────────
@@ -191,7 +219,7 @@ def build_context() -> str:
     """摘要 + 最近原文。Sheets 失敗時退回本機 SQLite 的最近 8 則（舊行為）。"""
     try:
         st = get_state()
-        tail = fetch_tail(st["watermark"])[-CONTEXT_TAIL_LINES:]
+        tail = _fetch_recent(st["watermark"])
         parts = []
         if st["summary"]:
             parts.append("【較早的對話摘要】\n" + st["summary"])
@@ -250,34 +278,46 @@ def compact_if_needed(llm=None) -> str:
     llm = llm or _default_llm
     if not _compact_lock.acquire(blocking=False):
         return "busy"
+    done = 0  # 這次呼叫已成功濃縮幾批
     try:
         st = get_state(refresh=True)
-        tail = fetch_tail(st["watermark"])
-        if len(tail) <= THRESHOLD:
-            return "skipped"
-        candidates = tail[: len(tail) - KEEP_RECENT]
-        batch = _pick_batch(st["summary"], candidates)
-        new_summary = None
-        try:
-            new_summary = llm(_build_prompt(st["summary"], batch))
-        except Exception as exc:
-            logger.warning("memory_store: llm raised %s: %s", type(exc).__name__, exc)
-        new_summary = (new_summary or "").strip()
-        if len(new_summary) < 10:
-            return _on_fail("llm returned empty/too short: %r" % new_summary[:80])
-        if len(new_summary) > MAX_SUMMARY_CHARS:
-            logger.warning("memory_store: summary %s chars, truncating", len(new_summary))
-            new_summary = new_summary[:MAX_SUMMARY_CHARS]
-        try:
-            _write_state(new_summary, st["watermark"] + len(batch))
-        except Exception as exc:
-            return _on_fail(f"write state failed: {exc}", status="error")
-        _counter["fails"] = 0
-        logger.info("memory_store: compacted %s rows, watermark %s -> %s",
-                    len(batch), st["watermark"], st["watermark"] + len(batch))
-        return "compacted"
+        while True:
+            rows, n_read = _fetch_rows(st["watermark"])
+            if len(rows) <= THRESHOLD:
+                break
+            candidates = rows[: len(rows) - KEEP_RECENT]
+            batch = _pick_batch(st["summary"], [(n, m) for _, n, m in candidates])
+            # 新 watermark = 這批最後一則所在的列號（中間有空列時，筆數會比列數少）
+            new_wm = candidates[len(batch) - 1][0]
+            new_summary = None
+            try:
+                new_summary = llm(_build_prompt(st["summary"], batch))
+            except Exception as exc:
+                logger.warning("memory_store: llm raised %s: %s", type(exc).__name__, exc)
+            new_summary = (new_summary or "").strip()
+            if len(new_summary) < 10:
+                status = _on_fail("llm returned empty/too short: %r" % new_summary[:80])
+                return "compacted" if done else status
+            if len(new_summary) > MAX_SUMMARY_CHARS:
+                logger.warning("memory_store: summary %s chars, truncating", len(new_summary))
+                new_summary = new_summary[:MAX_SUMMARY_CHARS]
+            old_wm = st["watermark"]
+            try:
+                st = _write_state(new_summary, new_wm)
+            except Exception as exc:
+                status = _on_fail(f"write state failed: {exc}", status="error")
+                return "compacted" if done else status
+            _counter["fails"] = 0
+            done += 1
+            logger.info("memory_store: compacted %s rows, watermark %s -> %s",
+                        len(batch), old_wm, new_wm)
+            # 只有積壓多到一次讀不完時才接著跑下一批，平常一次一批
+            if n_read < MAX_TAIL_READ or done >= MAX_BATCHES_PER_CALL:
+                break
+        return "compacted" if done else "skipped"
     except Exception as exc:
-        return _on_fail(f"{type(exc).__name__}: {exc}", status="error")
+        status = _on_fail(f"{type(exc).__name__}: {exc}", status="error")
+        return "compacted" if done else status
     finally:
         _compact_lock.release()
 
@@ -294,10 +334,54 @@ def _on_fail(detail: str, status: str = "llm_failed") -> str:
     return status
 
 
+def _append_log(member: str, text: str) -> bool:
+    """
+    把一則原文寫進「聊天記錄」。成功回 True；沒設定試算表或重試後仍失敗回 False。
+    不用 goal_tracker.log_chat_message：它會把寫入失敗吞掉，這則訊息就靜靜不見了。
+    """
+    sid = _sheet_id()
+    if not sid:
+        return False
+    from shared.sheets_safe import safe_cell
+    url = (f"https://sheets.googleapis.com/v4/spreadsheets/{sid}"
+           f"/values/{LOG_TAB}!A:C:append?valueInputOption=USER_ENTERED")
+    values = [[_now_str(), safe_cell(member), safe_cell(text)]]
+    detail = ""
+    for attempt in range(len(APPEND_RETRY_WAITS) + 1):
+        try:
+            _request("POST", url, json={"values": values})
+            return True
+        except SheetsError as exc:
+            detail = str(exc)[:200]
+            retryable = exc.status in RETRYABLE_STATUS
+        except requests.RequestException as exc:
+            detail = type(exc).__name__  # 例外字串會帶網址，只留類別名
+            retryable = True
+        except Exception as exc:
+            detail = type(exc).__name__
+            retryable = False
+        if not retryable or attempt >= len(APPEND_RETRY_WAITS):
+            break
+        wait = APPEND_RETRY_WAITS[attempt]
+        logger.warning("memory_store: append chat log failed (%s), retry in %ss", detail, wait)
+        time.sleep(wait)
+    # 把內容留在 log 裡，至少還能從主機 log 補回來
+    logger.error("memory_store: chat line NOT saved to sheet (%s): %s：%s",
+                 detail, member, str(text)[:MSG_CLIP])
+    try:
+        from utils import alert_once
+        alert_once("memory_append", f"聊天原文寫入 Sheet 失敗，這段時間的訊息沒有被記錄：{detail}")
+    except Exception:
+        pass
+    return False
+
+
 def log_and_compact(member: str, text: str) -> None:
     """取代 commands.py 裡的 log_chat_message 背景任務：先寫原文，每 N 則檢查一次 compact。"""
-    from goal_tracker import log_chat_message
-    log_chat_message(member, text)
+    try:
+        _append_log(member, text)
+    except Exception as exc:
+        logger.warning("memory_store.log_and_compact append: %s", type(exc).__name__)
     _counter["n"] += 1
     if _counter["n"] % CHECK_EVERY == 1:
         try:

@@ -43,7 +43,7 @@ def main():
         err = f"get_today_chat_logs failed: {type(exc).__name__}: {exc}\n{traceback.format_exc()[-500:]}"
         print(err)
         send_telegram_alert(err)
-        return
+        sys.exit(1)
 
     print(f"Chat logs today: {len(logs)} messages")
     if not logs:
@@ -53,6 +53,8 @@ def main():
         return
 
     logs_text = "\n".join(f"{member}：{msg}" for member, msg in logs)
+
+    summary_failed = False  # 群組摘要沒產生或沒存成功
 
     # 1. Group summary
     try:
@@ -68,13 +70,17 @@ def main():
         if group_summary:
             ok = add_memory(today, group_summary)
             print(f"Saved group summary for {today}: ok={ok}")
+            if ok is False:
+                summary_failed = True
         else:
             print("WARNING: group_summary is empty (Gemini returned None)")
             send_telegram_alert("daily_summary: Gemini returned None for group summary")
+            summary_failed = True
     except Exception as exc:
         err = f"Group summary failed: {type(exc).__name__}: {exc}\n{traceback.format_exc()[-500:]}"
         print(err)
         send_telegram_alert(err)
+        summary_failed = True
 
     # 2. Personal summaries for members who spoke today
     speakers = {m for m, _ in logs}
@@ -103,6 +109,11 @@ def main():
             err = f"Personal summary for {member} failed: {type(exc).__name__}: {exc}\n{traceback.format_exc()[-500:]}"
             print(err)
             send_telegram_alert(err)
+
+    if summary_failed:
+        # 不寫 last_run，修好後同一天可以直接重跑
+        print(f"Failed: group summary not saved ({len(logs)} messages, {len(speakers)} speakers)")
+        sys.exit(1)
 
     print(f"Done ({len(logs)} messages, {len(speakers)} speakers)")
     set_setting("daily_summary_last_run", today)

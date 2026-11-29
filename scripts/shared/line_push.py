@@ -46,6 +46,7 @@ def _reply_messages(reply_token: str, messages: list) -> bool:
     if not reply_token or not messages:
         return False
     try:
+        # reply token 只能用一次：只有「連線沒建立」（請求沒送出）才重試，讀取逾時不重試
         resp = _retry_http(
             lambda: requests.post(
                 "https://api.line.me/v2/bot/message/reply",
@@ -55,10 +56,17 @@ def _reply_messages(reply_token: str, messages: list) -> bool:
                 },
                 json={"replyToken": reply_token, "messages": messages},
                 timeout=15,
-            )
+            ),
+            retry_on=(requests.ConnectionError,),
         )
+    except requests.ReadTimeout:
+        # 請求已送出、只是沒等到回應：LINE 多半已送達，token 也用掉了。
+        # 回 True 讓呼叫端不要再用 push 補送同一句（否則群組會看到兩次）。
+        logger.warning("[LINE_REPLY] read timeout, outcome unknown: not retried, no push fallback")
+        _alert_once("reply_read_timeout", "⚠️ LINE reply 讀取逾時（結果不明，未重試、未用 push 補送）")
+        return True
     except Exception as exc:
-        logger.warning("_reply_messages failed: %s", exc)
+        logger.warning("_reply_messages failed: %s", type(exc).__name__)
         raise
     if resp is not None and not (200 <= resp.status_code < 300):
         body = (getattr(resp, "text", "") or "")[:200]
@@ -83,7 +91,7 @@ def reply_text(reply_token: str, text: str) -> bool:
     try:
         return bool(_reply_messages(reply_token, [{"type": "text", "text": text[:4900]}]))
     except Exception as exc:
-        logger.warning("reply_text failed: %s", exc)
+        logger.warning("reply_text failed: %s", type(exc).__name__)
         return False
 
 
@@ -91,7 +99,7 @@ def reply_image(reply_token: str, image_url: str, fallback_text: str = "圖片�
     try:
         _reply_messages(reply_token, [{"type": "image", "originalContentUrl": image_url, "previewImageUrl": image_url}])
     except Exception as exc:
-        logger.warning("reply_image failed: %s", exc)
+        logger.warning("reply_image failed: %s", type(exc).__name__)
         reply_text(reply_token, fallback_text)
 
 
@@ -99,7 +107,7 @@ def reply_audio(reply_token: str, audio_url: str, duration: int = 5000, fallback
     try:
         _reply_messages(reply_token, [{"type": "audio", "originalContentUrl": audio_url, "duration": duration}])
     except Exception as exc:
-        logger.warning("reply_audio failed: %s", exc)
+        logger.warning("reply_audio failed: %s", type(exc).__name__)
         reply_text(reply_token, fallback_text)
 
 
@@ -110,16 +118,17 @@ def reply_image_with_text(reply_token: str, image_url: str, text: str):
             {"type": "text", "text": text[:4900]},
         ])
     except Exception as exc:
-        logger.warning("reply_image_with_text failed: %s", exc)
+        logger.warning("reply_image_with_text failed: %s", type(exc).__name__)
         reply_text(reply_token, text)
 
 
-def _retry_http(fn, max_retries=3, backoff=2):
+def _retry_http(fn, max_retries=3, backoff=2,
+                retry_on=(requests.ConnectionError, requests.Timeout)):
     last_exc = None
     for attempt in range(max_retries):
         try:
             return fn()
-        except (requests.ConnectionError, requests.Timeout) as exc:
+        except retry_on as exc:
             last_exc = exc
             if attempt < max_retries - 1:
                 time.sleep(backoff ** attempt)
@@ -171,7 +180,7 @@ def push_messages(to: str, messages: list):
             logger.info("[LINE_PUSH] start to=%s len=%d", short_to, len(str(messages)))
             _record_sent(resp, messages, to if to.startswith("C") else None)
     except Exception as exc:
-        logger.warning("push_messages failed: %s", exc)
+        logger.warning("push_messages failed: %s", type(exc).__name__)
 
 
 def push_text(to: str, text: str):
