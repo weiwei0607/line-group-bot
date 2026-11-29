@@ -169,17 +169,21 @@ SQLite (bot_state.db + tts_store.db)
 | `LINE_CHANNEL_ACCESS_TOKEN` | LINE Messaging API token | ✅ |
 | `LINE_CHANNEL_SECRET` | LINE Channel Secret | ✅ |
 | `LINE_GROUP_ID` | 預設推播目標群組 ID | ✅ |
-| `GEMINI_API_KEY` | Google Gemini API key | ✅ |
-| `RENDER_EXTERNAL_URL` | Render 部署網址 | ✅ |
+| `GROQ_API_KEY` | Groq API key（AI 回覆的第一順位；沒設就全部落到 Gemini） | ✅ |
+| `GEMINI_API_KEY` | Google Gemini API key（Groq 失敗時的備援；語音轉文字、每週測驗／作業直接用它） | ✅ |
+| `RENDER_EXTERNAL_URL` | Render 部署網址（Render 會自動帶入，不用自己設） | ✅ |
+| `CRON_SECRET` | `/daily_push`（早安推播）的 Bearer 密鑰；沒設該端點一律回 403 | ❌ |
 | `TELEGRAM_BOT_TOKEN` | Telegram bot token（監控告警） | ❌ |
 | `TELEGRAM_CHAT_ID` | Telegram chat ID（監控告警） | ❌ |
 | `RAPIDAPI_KEY` | RapidAPI key（翻譯/電影等額度服務） | ❌ |
+
+完整清單（含 Google Sheets 相關與其他選填變數）見 `.env.example`。選填變數不要留空值（`KEY=`），不用就不要設。
 
 ### 步驟
 1. Fork / clone 本專案
 2. 在 Render 建立 Web Service，連接 GitHub repo（`render.yaml` 已設定好）
 3. 設定上述環境變數
-4. 在 LINE Developers Console 設定 Webhook URL：`https://<your-app>.onrender.com/webhook`
+4. 在 LINE Developers Console 設定 Webhook URL：`https://<your-app>.onrender.com/callback`
 5. 機器人加入群組後即可使用
 
 ---

@@ -9,6 +9,8 @@ services:
         sync: false
       - key: LINE_CHANNEL_ACCESS_TOKEN
         sync: false
+      - key: GROQ_API_KEY
+        sync: false
       - key: GEMINI_API_KEY
         sync: false
       - key: LINE_BOT_NAME
@@ -32,4 +34,6 @@ services:
       - key: TELEGRAM_CHAT_ID
         sync: false
       - key: OWM_API_KEY
+        sync: false
+      - key: CRON_SECRET
         sync: false

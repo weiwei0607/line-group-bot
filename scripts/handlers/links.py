@@ -6,6 +6,7 @@ import os
 import re
 import requests
 from datetime import datetime, timezone, timedelta
+from shared.sheets_safe import safe_cell
 
 TW_TZ = timezone(timedelta(hours=8))
 _SHEET_ID = os.environ.get("GOAL_SHEET_ID", "").strip()
@@ -106,8 +107,16 @@ def _append_row(row):
 
 
 def extract_urls(text: str) -> list[str]:
-    pattern = r'https?://[^\s\u3000<>"{}|\\^`\[\]]+'
-    found = re.findall(pattern, text)
+    # 只收 ASCII 的網址字元：中文和全形標點（，。！？）」…）常直接黏在網址後面，不能算進網址
+    pattern = r"https?://[A-Za-z0-9\-._~:/?#@!$&'()*+,;=%]+"
+    found = []
+    for url in re.findall(pattern, text):
+        url = url.rstrip(".,;:!?'")
+        # 「(https://…)」這種包在括號裡的，結尾多出來的 ) 不是網址的一部分
+        while url.endswith(")") and url.count(")") > url.count("("):
+            url = url[:-1].rstrip(".,;:!?'")
+        if re.match(r"https?://[A-Za-z0-9\[]", url):
+            found.append(url)
     return list(dict.fromkeys(found))
 
 
@@ -212,7 +221,8 @@ def fetch_title(url: str, timeout: int = 8) -> tuple[str, str]:
 def save_link(member: str, url: str, title: str = "", snippet: str = "") -> bool:
     if not title:
         title, snippet = fetch_title(url)
-    return _append_row([_today(), _now(), member, title, url, snippet])
+    # 標題和摘要是從外部網頁抓來的，成員暱稱是使用者自訂的，都不能被 Sheets 當成公式
+    return _append_row([_today(), _now(), safe_cell(member), safe_cell(title), url, safe_cell(snippet)])
 
 
 def list_links(limit: int = 10) -> list[dict]:
@@ -256,9 +266,32 @@ def search_links(keyword: str) -> list[dict]:
 
 # ── webhook handlers ─────────────────────────────
 
-def handle_link_command(reply_token: str, text: str, member: str, reply_fn) -> bool:
+# commands.py 裡「開頭比對」的指令。這些訊息帶網址時要留給後面的指令處理，不能被自動存連結搶走。
+# commands.py 新增可帶網址參數的開頭指令時，這裡要一起加。
+_COMMAND_PREFIX_RE = re.compile(
+    r"^(?:!|記事|筆記|找記事|搜尋記事|記事搜尋|刪除記事|連結庫|找連結|搜尋連結"
+    r"|設目標|打卡|完成\s|完成待辦|幫我想目標|提醒(?:我|\s)|叫我|翻\s|摘要|寶可夢|BMI|消耗熱量"
+    r"|QR\s|找影片\s|改寫\s|配對星座|投票\s|答\s)",
+    re.IGNORECASE,
+)
+
+
+def _mentions_bot(text: str) -> bool:
+    """跟 commands.py 判斷「被點名」用同一組字，但先拿掉網址（網址裡剛好有 bot 不算）。"""
+    rest = re.sub(r"https?://\S+", " ", text)
+    names = ["小棉襖", "機器人"]
+    try:
+        from config import BOT_NAME, BOT_DISPLAY_NAME
+        names += [BOT_NAME, BOT_DISPLAY_NAME]
+    except Exception:
+        pass
+    return any(n and n in rest for n in names) or "bot" in rest.lower()
+
+
+def handle_link_command(reply_token: str, text: str, member: str, reply_fn, addressed: bool = False) -> bool:
+    """addressed：呼叫端已知這則訊息是對 bot 說的（開頭 @bot 已被去掉，或引用了 bot 的訊息）。"""
     urls = extract_urls(text)
-    if urls and not text.startswith(("記事", "筆記", "找記事", "刪除記事", "連結庫", "找連結")):
+    if urls and not addressed and not _COMMAND_PREFIX_RE.match(text) and not _mentions_bot(text):
         saved = []
         for url in urls:
             if save_link(member or "朋友", url):

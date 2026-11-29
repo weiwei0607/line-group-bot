@@ -38,6 +38,11 @@ class GoogleAuthError(RuntimeError):
     pass
 
 
+class SheetsUnavailable(Exception):
+    """Google 授權或 Sheets 讀取失敗。用來和「真的沒資料」區分。"""
+    pass
+
+
 def _get_token():
     now = time.time()
     with _token_lock:
@@ -110,7 +115,26 @@ def _sheets_get(token, range_):
     r = _retry_http(
         lambda: requests.get(url, headers={"Authorization": f"Bearer {token}"}, timeout=10)
     )
+    if not r.ok:
+        # 讀不到不能回 []，否則呼叫端會當成「沒資料」（訊息不帶網址，避免試算表 ID 外流）
+        raise SheetsUnavailable(f"Sheets 讀取失敗 HTTP {r.status_code}（{range_.split('!')[0]}）")
     return r.json().get("values", [])
+
+
+def sheets_preflight() -> None:
+    """排程腳本推播前先呼叫：Google 授權或一次簡單讀取失敗就丟 SheetsUnavailable。"""
+    if not GOAL_SHEET_ID:
+        raise SheetsUnavailable("GOAL_SHEET_ID 未設定")
+    try:
+        token = _get_token()
+        _sheets_get(token, "目標!A1:A1")
+    except SheetsUnavailable:
+        raise
+    except GoogleAuthError as exc:
+        raise SheetsUnavailable(str(exc)) from exc
+    except Exception as exc:
+        # 例外字串可能含網址，只留類別名稱
+        raise SheetsUnavailable(f"Sheets 無法連線：{type(exc).__name__}") from exc
 
 
 def _sheets_append(token, range_, values):
