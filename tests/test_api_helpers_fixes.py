@@ -161,56 +161,55 @@ class GuardCounterExampleTests(unittest.TestCase):
 # ─── 3. smart_translate ───────────────────────────────────
 
 class SmartTranslateTests(unittest.TestCase):
+    """順序：快取 → Gemini（線上一直實際在用的路）→ Gemini 沒結果才試 RapidAPI → 都失敗回原文。"""
+
     def setUp(self):
         api_helpers._TRANSLATE_CACHE.clear()
         api_helpers._translate_down_until.clear()
         self.addCleanup(api_helpers._TRANSLATE_CACHE.clear)
         self.addCleanup(api_helpers._translate_down_until.clear)
 
-    def test_failing_rapidapi_source_is_skipped_for_a_while(self):
-        # RapidAPI 壞掉時不要每一句都先白等兩次再走 Gemini
+    def test_gemini_success_never_calls_rapidapi(self):
         with mock.patch.object(api_helpers, "RAPIDAPI_KEYS", ["rk-test"]), \
-                mock.patch.object(api_helpers.requests, "post", return_value=FakeResp(403, {})) as post, \
-                mock.patch.object(api_helpers.requests, "get", return_value=FakeResp(410, {})) as get, \
-                mock.patch.object(api_helpers, "call_gemini", side_effect=["一", "二", "三"]):
-            self.assertEqual(api_helpers.smart_translate("one"), "一")
-            self.assertEqual(api_helpers.smart_translate("two"), "二")
-            self.assertEqual(post.call_count, 1)
-            self.assertEqual(get.call_count, 1)
-            # 冷卻時間過了會再試一次
-            for k in api_helpers._translate_down_until:
-                api_helpers._translate_down_until[k] = 0
-            self.assertEqual(api_helpers.smart_translate("three"), "三")
-            self.assertEqual(post.call_count, 2)
-            self.assertEqual(get.call_count, 2)
+                mock.patch.object(api_helpers.requests, "post") as post, \
+                mock.patch.object(api_helpers.requests, "get") as get, \
+                mock.patch.object(api_helpers, "call_gemini", return_value="土星有環") as gem:
+            self.assertEqual(api_helpers.smart_translate("Saturn has rings"), "土星有環")
+            self.assertEqual(api_helpers.smart_translate("Saturn has rings"), "土星有環")
+        post.assert_not_called()
+        get.assert_not_called()
+        self.assertEqual(gem.call_count, 1)  # 第二次走快取
 
-    def test_rapidapi_path_is_actually_called(self):
+    def test_rapidapi_used_when_gemini_fails(self):
         ok = FakeResp(200, {"translatedTexts": ["土星有環"]})
         with mock.patch.object(api_helpers, "RAPIDAPI_KEYS", ["rk-test"]), \
                 mock.patch.object(api_helpers.requests, "post", return_value=ok) as post, \
                 mock.patch.object(api_helpers.requests, "get") as get, \
-                mock.patch.object(api_helpers, "call_gemini",
-                                  side_effect=AssertionError("RapidAPI 成功就不該用 Gemini")):
+                mock.patch.object(api_helpers, "call_gemini", return_value=None) as gem:
             self.assertEqual(api_helpers.smart_translate("Saturn has rings"), "土星有環")
+            # 成功的翻譯進快取，第二次不再打任何 API
+            self.assertEqual(api_helpers.smart_translate("Saturn has rings"), "土星有環")
+        # 以前這裡是 NameError（_RAPIDAPI_KEYS 沒被 import），key 從來沒送出去過
         self.assertEqual(post.call_args.kwargs["headers"]["x-rapidapi-key"], "rk-test")
+        self.assertEqual(post.call_count, 1)
+        self.assertEqual(gem.call_count, 1)
         get.assert_not_called()
 
-    def test_second_rapidapi_path_then_gemini(self):
+    def test_second_rapidapi_source_used_when_first_fails(self):
         with mock.patch.object(api_helpers, "RAPIDAPI_KEYS", ["rk-test"]), \
                 mock.patch.object(api_helpers.requests, "post", return_value=FakeResp(403, {})), \
                 mock.patch.object(api_helpers.requests, "get",
                                   return_value=FakeResp(200, {"translatedText": "土星"})) as get, \
-                mock.patch.object(api_helpers, "call_gemini") as gem:
+                mock.patch.object(api_helpers, "call_gemini", return_value=None):
             self.assertEqual(api_helpers.smart_translate("Saturn"), "土星")
         self.assertEqual(get.call_args.kwargs["headers"]["x-rapidapi-key"], "rk-test")
-        gem.assert_not_called()
 
-    def test_no_rapidapi_key_goes_straight_to_gemini(self):
+    def test_no_rapidapi_key_never_calls_rapidapi(self):
         with mock.patch.object(api_helpers, "RAPIDAPI_KEYS", []), \
                 mock.patch.object(api_helpers.requests, "post") as post, \
                 mock.patch.object(api_helpers.requests, "get") as get, \
-                mock.patch.object(api_helpers, "call_gemini", return_value="土星有環"):
-            self.assertEqual(api_helpers.smart_translate("Saturn has rings"), "土星有環")
+                mock.patch.object(api_helpers, "call_gemini", return_value=None):
+            self.assertEqual(api_helpers.smart_translate("Saturn has rings"), "Saturn has rings")
         post.assert_not_called()
         get.assert_not_called()
 
@@ -219,14 +218,35 @@ class SmartTranslateTests(unittest.TestCase):
         with mock.patch.object(api_helpers, "RAPIDAPI_KEYS", ["rk-test"]), \
                 mock.patch.object(api_helpers.requests, "post", return_value=weird), \
                 mock.patch.object(api_helpers.requests, "get", return_value=FakeResp(410, {})), \
-                mock.patch.object(api_helpers, "call_gemini", return_value="土星"):
-            self.assertEqual(api_helpers.smart_translate("Saturn"), "土星")
+                mock.patch.object(api_helpers, "call_gemini", return_value=None):
+            self.assertEqual(api_helpers.smart_translate("Saturn"), "Saturn")
+        self.assertEqual(api_helpers._TRANSLATE_CACHE, {})
 
-    def test_failed_translation_is_not_cached(self):
-        with mock.patch.object(api_helpers, "RAPIDAPI_KEYS", []), \
+    def test_failing_rapidapi_source_is_skipped_for_a_while(self):
+        # Gemini 掛掉、RapidAPI 也壞掉時，不要每一句都再白等兩次
+        with mock.patch.object(api_helpers, "RAPIDAPI_KEYS", ["rk-test"]), \
+                mock.patch.object(api_helpers.requests, "post", return_value=FakeResp(403, {})) as post, \
+                mock.patch.object(api_helpers.requests, "get", return_value=FakeResp(410, {})) as get, \
+                mock.patch.object(api_helpers, "call_gemini", return_value=None):
+            self.assertEqual(api_helpers.smart_translate("one"), "one")
+            self.assertEqual(api_helpers.smart_translate("two"), "two")
+            self.assertEqual(post.call_count, 1)
+            self.assertEqual(get.call_count, 1)
+            # 冷卻時間過了會再試一次
+            for k in api_helpers._translate_down_until:
+                api_helpers._translate_down_until[k] = 0
+            self.assertEqual(api_helpers.smart_translate("three"), "three")
+            self.assertEqual(post.call_count, 2)
+            self.assertEqual(get.call_count, 2)
+
+    def test_everything_failing_returns_original_and_is_not_cached(self):
+        with mock.patch.object(api_helpers, "RAPIDAPI_KEYS", ["rk-test"]), \
+                mock.patch.object(api_helpers.requests, "post", side_effect=RuntimeError("boom")), \
+                mock.patch.object(api_helpers.requests, "get", return_value=FakeResp(410, {})), \
                 mock.patch.object(api_helpers, "call_gemini", return_value=None):
             self.assertEqual(api_helpers.smart_translate("Saturn has rings"), "Saturn has rings")
         self.assertEqual(api_helpers._TRANSLATE_CACHE, {})
+        # 以前失敗時會把英文原文快取一小時；現在 Gemini 恢復後下一次就翻得出來
         with mock.patch.object(api_helpers, "RAPIDAPI_KEYS", []), \
                 mock.patch.object(api_helpers, "call_gemini", return_value="土星有環") as gem:
             self.assertEqual(api_helpers.smart_translate("Saturn has rings"), "土星有環")

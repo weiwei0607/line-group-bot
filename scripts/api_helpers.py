@@ -101,7 +101,7 @@ def _translate_cache_set(text: str, target: str, result: str):
         _TRANSLATE_CACHE.pop(next(iter(_TRANSLATE_CACHE)))
 
 
-# ─── 智慧翻譯：RapidAPI 為主，Gemini 為 fallback ───────────
+# ─── 智慧翻譯：Gemini 為主，RapidAPI 為 fallback ───────────
 
 def _already_chinese(text: str) -> bool:
     """漢字佔文字（不算數字、標點、空白）三成以上才算已經是中文。
@@ -113,8 +113,9 @@ def _already_chinese(text: str) -> bool:
     return cjk / len(letters) >= 0.3
 
 
-# RapidAPI 翻譯以前因為 NameError 從沒真的被呼叫過。修好後如果帳號沒訂閱或服務掛了，
-# 不要讓每一句翻譯都先白等兩次：失敗一次就先停用該來源 10 分鐘，直接走 Gemini。
+# RapidAPI 翻譯以前因為 NameError 從沒真的被呼叫過，線上實際一直只用 Gemini；
+# 沒在線上驗證過（可能回簡體），所以只當 Gemini 失敗時的備援。
+# 帳號沒訂閱或服務掛了的話，失敗一次就先停用該來源 10 分鐘，不要每一句都白等。
 _TRANSLATE_COOLDOWN = 600
 _translate_down_until: dict[str, float] = {}
 
@@ -124,7 +125,7 @@ def _translate_source_up(name: str) -> bool:
 
 
 def smart_translate(text: str, target: str = "zh-TW") -> str:
-    """先嘗試 RapidAPI 翻譯，失敗再用 Gemini"""
+    """快取 → Gemini → Gemini 沒結果才試 RapidAPI → 都失敗回原文。只有成功的翻譯會進快取。"""
     if not text or not text.strip():
         return text
     # 已經是中文直接回傳
@@ -133,10 +134,15 @@ def smart_translate(text: str, target: str = "zh-TW") -> str:
     cached = _translate_cache_get(text, target)
     if cached is not None:
         return cached
+    # 1. Gemini（線上一直實際在用的路）
+    result = call_gemini(f"翻成繁體中文，只給翻譯結果：{text}")
+    if result:
+        _translate_cache_set(text, target, result)
+        return result
     tl = target.split("-")[0] if "-" in target else target
     # config 的 _RAPIDAPI_KEYS 是底線開頭，import * 帶不進來；要用公開別名 RAPIDAPI_KEYS
     rapid_key = RAPIDAPI_KEYS[0] if RAPIDAPI_KEYS else ""
-    # 1. 嘗試 OpenL Translate
+    # 2. 備援：OpenL Translate
     out = None
     if rapid_key and _translate_source_up("openl"):
         try:
@@ -163,7 +169,7 @@ def smart_translate(text: str, target: str = "zh-TW") -> str:
     if isinstance(out, str) and out.strip():
         _translate_cache_set(text, target, out)
         return out
-    # 2. 嘗試 Just Translated（目前 Yandex v1 回 410，保留待修復）
+    # 3. 備援：Just Translated（目前 Yandex v1 回 410，保留待修復）
     out = None
     if rapid_key and _translate_source_up("just"):
         try:
@@ -190,12 +196,8 @@ def smart_translate(text: str, target: str = "zh-TW") -> str:
     if isinstance(out, str) and out.strip():
         _translate_cache_set(text, target, out)
         return out
-    # 3. Fallback 到 Gemini
-    result = call_gemini(f"翻成繁體中文，只給翻譯結果：{text}")
-    if not result:
-        return text  # 失敗不進快取，下次還會再試
-    _translate_cache_set(text, target, result)
-    return result
+    # 4. 都失敗：回原文，不進快取，下次還會再試
+    return text
 
 
 # ─── LINE helpers ─────────────────────────────────────────
