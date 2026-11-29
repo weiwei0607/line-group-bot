@@ -38,7 +38,7 @@ def main():
 
     # 讀取聊天記錄
     try:
-        logs = get_today_chat_logs()
+        logs = get_today_chat_logs(strict=True)
     except Exception as exc:
         err = f"get_today_chat_logs failed: {type(exc).__name__}: {exc}\n{traceback.format_exc()[-500:]}"
         print(err)

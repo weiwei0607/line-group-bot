@@ -638,9 +638,14 @@ def log_chat_message(member, message) -> None:
         import logging; logging.getLogger(__name__).warning("Silent error: %s", _exc)
 
 
-def get_today_chat_logs() -> list:
-    """Returns today's chat logs as [(member, message), ...]"""
+def get_today_chat_logs(strict: bool = False) -> list:
+    """Returns today's chat logs as [(member, message), ...]
+
+    strict=True：讀不到時丟 SheetsUnavailable，不把「讀取失敗」當成「今天沒對話」。
+    """
     if not GOAL_SHEET_ID:
+        if strict:
+            raise SheetsUnavailable("GOAL_SHEET_ID not set")
         return []
     try:
         token = _get_token()
@@ -651,7 +656,8 @@ def get_today_chat_logs() -> list:
             if len(row) >= 3 and row[0].startswith(today):
                 result.append((row[1], row[2]))
         return result[-200:]  # cap at 200 messages
-    except Exception:
+    except Exception as exc:
+        _read_failed("get_today_chat_logs", exc, strict)
         return []
 
 

@@ -257,7 +257,13 @@ def main():
 
     # 最後一天：週期總結 + 再次提醒設下輪目標
     elif day == total:
-        results.append(send_line_message(build_summary_text(cycle_id)))
+        # 總結要讀試算表；讀不到就不發（發出去會是空的總結），也不寫 last_run
+        try:
+            summary = build_summary_text(cycle_id)
+        except goal_tracker.SheetsUnavailable as exc:
+            print(f"Sheets unavailable, cycle summary not sent: {exc}")
+            sys.exit(1)
+        results.append(send_line_message(summary))
         results.append(send_line_message(build_next_cycle_reminder()))
         sent.append("cycle summary + next cycle")
 

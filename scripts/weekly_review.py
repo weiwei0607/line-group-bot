@@ -50,7 +50,7 @@ def main():
                 if is_goal_completed(member, g, completed):
                     cnt = elapsed
                 else:
-                    cnt = _goal_days_from_log(member_log, g)
+                    cnt = _goal_days_from_log(member_log, g, member_goals)
                 total_goal_days += cnt
                 goal_details.append({
                     "keyword": _goal_keyword(g),

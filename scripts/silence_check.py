@@ -10,7 +10,8 @@ from datetime import datetime, timezone, timedelta
 from goal_tracker import get_last_activity, TW_TZ, _now
 from utils import call_gemini, send_line_message
 
-SILENCE_HOURS = int(os.environ.get("SILENCE_HOURS", "48"))
+# 變數存在但是空字串時也要走預設值
+SILENCE_HOURS = int((os.environ.get("SILENCE_HOURS") or "").strip() or 48)
 
 
 FALLBACK_MESSAGES = [

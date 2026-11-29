@@ -283,6 +283,12 @@ def send_line_message(text: str, group_id: str | None = None, mentions: list | N
                       getattr(resp, "status_code", None), (getattr(resp, "text", "") or "")[:200])
         return False
     logging.info("send_line_message: status=%s", resp.status_code)
+    # 記下送出的 message id，成員引用這則推播時才會被當成點名；記不到不影響送訊
+    try:
+        import sent_messages
+        sent_messages.record_from_response(resp, [msg], gid if gid.startswith("C") else None)
+    except Exception as exc:
+        logging.debug("send_line_message: record sent id skipped: %s", type(exc).__name__)
     return True
 
 

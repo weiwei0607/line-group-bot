@@ -638,9 +638,14 @@ def handle_message(event):
     elif text.startswith("完成 "):
         goal_input = text[3:].strip()
         cycle_id, _, _ = get_cycle_info()
-        goals_dict = get_goals(cycle_id)
-        user_goals = goals_dict.get(member_label, [])
-        if not user_goals:
+        from goal_tracker import SheetsUnavailable
+        try:
+            user_goals = get_goals(cycle_id, strict=True).get(member_label, [])
+        except SheetsUnavailable:
+            user_goals = None
+        if user_goals is None:
+            reply_text = "⚠️ 現在讀不到試算表，不是你沒設目標。請稍後再試一次。"
+        elif not user_goals:
             reply_text = "你這週期還沒設目標，先輸入：設目標：目標1 / 目標2"
         else:
             matched = None
