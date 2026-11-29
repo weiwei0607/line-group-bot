@@ -95,6 +95,141 @@ class SheetsPreflightTest(PatchMixin, unittest.TestCase):
         set_setting.assert_not_called()
 
 
+# ─── 1b. preflight 之後的讀取失敗也不能推播（strict 讀取、先組好再推）───
+
+def _strict_fail(value):
+    """模擬 goal_tracker 的讀取函式：strict=True 時讀取失敗丟 SheetsUnavailable，否則回空值"""
+    def _read(*a, strict=False, **kw):
+        if strict:
+            raise _Unavailable("Sheets 讀取失敗 HTTP 500")
+        return value
+    return _read
+
+
+class StrictReadTest(PatchMixin, unittest.TestCase):
+    def _reminder_setup(self, day=3, total=10, hour=21):
+        self.pre = self.patch_preflight()
+        self.patch(goal_reminder, "_now", return_value=datetime(2026, 11, 23, hour, 0, tzinfo=TW))
+        self.patch(goal_reminder, "get_cycle_info", return_value=("2026-11-21", day, total))
+        self.get_goals = self.patch(goal_reminder, "get_goals", return_value={"太后": ["每天走路"]})
+        self.get_today = self.patch(goal_reminder, "get_today_checkins", return_value={"太后": "走路"})
+        self.get_stats = self.patch(goal_reminder, "get_checkin_stats", return_value={"太后": ["2026-11-21"]})
+        self.patch(goal_reminder, "get_user_id_by_nickname", return_value=UID)
+        self.patch(goal_reminder, "get_todos_by_date",
+                   return_value=[{"member": "毛毛", "content": "繳費"}])
+        self.patch(goal_reminder, "get_overdue_todos", return_value=[])
+        self.get_setting = self.patch(goal_tracker, "get_setting", return_value=None)
+        self.set_setting = self.patch(goal_tracker, "set_setting", return_value=True)
+        self.send = self.patch(goal_reminder, "send_line_message", return_value=True)
+
+    def assertNothingPushed(self, fn):
+        with self.assertRaises(SystemExit) as cm:
+            quiet(fn)
+        self.assertEqual(cm.exception.code, 1)
+        self.send.assert_not_called()
+
+    def test_goal_reminder_goals_read_failure_after_preflight_pushes_nothing(self):
+        self._reminder_setup()
+        self.get_goals.side_effect = _strict_fail({})
+        self.assertNothingPushed(goal_reminder.main)
+        self.set_setting.assert_not_called()
+
+    def test_goal_reminder_checkins_read_failure_after_preflight_pushes_nothing(self):
+        self._reminder_setup()
+        self.get_today.side_effect = _strict_fail({})
+        self.assertNothingPushed(goal_reminder.main)
+        self.set_setting.assert_not_called()
+
+    def test_goal_reminder_day1_goals_read_failure_pushes_nothing(self):
+        self._reminder_setup(day=1)
+        self.get_goals.side_effect = _strict_fail({})
+        self.assertNothingPushed(goal_reminder.main)
+        self.set_setting.assert_not_called()
+
+    def test_goal_reminder_midcycle_stats_read_failure_pushes_nothing(self):
+        # 第 5 天：每日提醒讀得到，但中期提醒的打卡統計讀不到 → 連每日提醒都不能先送出去
+        self._reminder_setup(day=5)
+        self.get_stats.side_effect = _strict_fail({})
+        self.assertNothingPushed(goal_reminder.main)
+        self.set_setting.assert_not_called()
+
+    def test_goal_reminder_final_sprint_stats_read_failure_pushes_nothing(self):
+        self._reminder_setup(day=9)
+        self.get_stats.side_effect = _strict_fail({})
+        self.assertNothingPushed(goal_reminder.main)
+        self.set_setting.assert_not_called()
+
+    def test_goal_reminder_last_day_summary_failure_pushes_nothing(self):
+        # 最後一天：週期總結讀不到時，每日提醒不能已經先推出去（否則重跑會整包重送）
+        self._reminder_setup(day=10)
+        self.patch(goal_reminder, "build_summary_text", side_effect=_Unavailable("打卡 讀取失敗"))
+        self.assertNothingPushed(goal_reminder.main)
+        self.set_setting.assert_not_called()
+
+    def test_goal_reminder_last_day_ok_pushes_in_original_order(self):
+        self._reminder_setup(day=10)
+        self.patch(goal_reminder, "build_summary_text", return_value="📊 週期總結")
+        quiet(goal_reminder.main)
+        texts = [c.args[0] for c in self.send.call_args_list]
+        self.assertEqual(len(texts), 5)
+        self.assertIn("今日打卡提醒", texts[0])
+        self.assertEqual(texts[1], "📊 週期總結")
+        self.assertIn("週期即將結束", texts[2])
+        self.assertIn("明天待辦提醒", texts[3])
+        self.assertIn("今日待辦", texts[4])
+        self.set_setting.assert_called_once_with("goal_reminder_last_run", "2026-11-23")
+
+    def test_goal_reminder_builders_read_strictly(self):
+        self._reminder_setup(day=5)
+        quiet(goal_reminder.main)
+        for m in (self.get_goals, self.get_today, self.get_stats):
+            self.assertTrue(m.call_args_list)
+            for c in m.call_args_list:
+                self.assertIs(c.kwargs.get("strict"), True)
+
+    def test_goal_reminder_outside_window_skips_without_preflight(self):
+        # 本來就不會送任何東西的執行，不能因為 Sheets 一時讀不到變成紅燈
+        self._reminder_setup(hour=15)
+        self.pre.side_effect = _Unavailable("HTTP 500")
+        out = quiet(goal_reminder.main)
+        self.assertIn("outside allowed window", out)
+        self.pre.assert_not_called()
+        self.send.assert_not_called()
+
+    def test_goal_reminder_already_ran_skips_without_preflight(self):
+        self._reminder_setup()
+        self.pre.side_effect = _Unavailable("HTTP 500")
+        self.get_setting.return_value = "2026-11-23"
+        out = quiet(goal_reminder.main)
+        self.assertIn("already ran", out)
+        self.pre.assert_not_called()
+        self.send.assert_not_called()
+
+    def _weekly_setup(self):
+        self.patch_preflight()
+        self.patch(weekly_review, "get_cycle_info", return_value=("2026-11-21", 2, 10))
+        self.readers = {
+            name: self.patch(weekly_review, name, return_value={})
+            for name in ("get_goals", "get_checkin_stats", "get_checkin_log")
+        }
+        self.patch(weekly_review, "get_completed_goals", return_value={})
+        self.patch(weekly_review, "call_gemini", return_value=None)
+        self.send = self.patch(weekly_review, "send_line_message", return_value=True)
+
+    def test_weekly_review_read_failure_after_preflight_pushes_nothing(self):
+        for name in ("get_goals", "get_checkin_stats", "get_checkin_log"):
+            with self.subTest(reader=name):
+                self._weekly_setup()
+                self.readers[name].side_effect = _strict_fail({})
+                self.assertNothingPushed(weekly_review.main)
+
+    def test_weekly_review_reads_strictly(self):
+        self._weekly_setup()
+        quiet(weekly_review.main)
+        for m in self.readers.values():
+            self.assertIs(m.call_args.kwargs.get("strict"), True)
+
+
 # ─── 2. LINE 推播失敗 → exit 1、不寫 last_run ─────────────
 
 class GoalReminderPushFailureTest(PatchMixin, unittest.TestCase):

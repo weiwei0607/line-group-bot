@@ -229,7 +229,8 @@ _SIMPLE_HANDLERS = [
     (_whole(r'今日\s*(?:' + _SIGNS + r')座?(?:運勢)?'), _cmd_horoscope),
     (_whole(r'(?:今日)?運勢'), _cmd_horoscope),
     (_whole(r'占卜'), _cmd_fortune),
-    (_whole(r'(?:今天)?誰(?:請客?|買單?)'), _cmd_who_pays),
+    # 只收原本那四種說法；「誰買？」「誰請？」是家人平常聊天會講的話，不能跳出來抽人
+    (_whole(r'(?:今天)?誰請客|(?:今天)?誰買單|今天誰請|今天誰買'), _cmd_who_pays),
     (re.compile(r'^抽籤|^幫我(選|決定)|^選一個'), _cmd_draw_lots),
     (re.compile(r'^給我建議|^今日忠告|^人生建議|^今日建議|^金玉良言'), _cmd_advice),
     # 比較專門的要排在「笑話」「冷知識」前面

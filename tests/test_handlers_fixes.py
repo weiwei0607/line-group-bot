@@ -56,7 +56,6 @@ class TestLinkAutoSaveDoesNotSwallow(unittest.TestCase):
             "小棉襖 你覺得這篇如何 https://example.com/a",
             "你看 @小棉襖 https://example.com/a",
             "機器人幫我看 https://example.com/a",
-            "https://example.com/a小棉襖你看一下",
         ):
             handled, save, reply = self._call(text)
             self.assertFalse(handled, text)
@@ -69,12 +68,70 @@ class TestLinkAutoSaveDoesNotSwallow(unittest.TestCase):
             # 網址本身含 bot 不算點名
             "https://example.com/robot/x",
             "https://example.com/chatbot",
+            # 網址路徑裡剛好有 bot 的名字也不算點名
+            "https://zh.wikipedia.org/wiki/機器人",
         ):
             handled, save, reply = self._call(text)
             self.assertTrue(handled, text)
             save.assert_called_once()
             reply.assert_called_once()
             self.assertIn("已儲存 1 個連結", reply.call_args[0][1])
+
+    def test_ordinary_text_starting_with_command_word_is_saved(self):
+        # 指令字同時也是一般用詞：後面沒有空白或冒號就不是指令，照舊存連結
+        for text in (
+            "寶可夢新片預告 https://youtu.be/abc",
+            "打卡點在這 https://maps.app.goo.gl/xyz",
+            "設目標達成了 https://example.com/a",
+            "摘要在這裡 https://example.com/a",
+            "筆記在這 https://example.com/a",
+            "記事本範本 https://example.com/a",
+            "連結庫教學 https://example.com/a",
+            "提醒我一下這個 https://example.com/a",
+            "提醒大家看 https://example.com/a",
+            "完成待辦的方法 https://example.com/a",
+            "幫我想目標的文章 https://example.com/a",
+            "BMI計算機 https://example.com/a",
+            "消耗熱量表 https://example.com/a",
+            "配對星座的文章 https://example.com/a",
+            "QRcode 產生器 https://example.com/a",
+            "投票網址https://example.com/a",
+            "找影片的網站 https://example.com/a",
+        ):
+            handled, save, reply = self._call(text)
+            self.assertTrue(handled, text)
+            save.assert_called_once()
+            self.assertIn("已儲存 1 個連結", reply.call_args[0][1])
+
+    def test_command_word_followed_by_space_or_colon_is_a_command(self):
+        for text in (
+            "寶可夢 皮卡丘 https://example.com/a",
+            "寶可夢：皮卡丘 https://example.com/a",
+            "打卡 跑步 https://example.com/run",
+            "打卡：跑步 https://example.com/run",
+            "打卡:跑步 https://example.com/run",
+            "打卡\nhttps://example.com/run",
+            "設目標 看完 https://example.com/l",
+            "設目標：看完 https://example.com/l",
+            "摘要 https://example.com/news",
+            "摘要：https://example.com/news",
+            "摘要https://example.com/news",
+            "筆記 標題 https://example.com/a",
+            "提醒我明天看 https://example.com/a",
+            "提醒我12/5看 https://example.com/a",
+            "提醒我晚上九點看 https://example.com/a",
+            "提醒我 明天 看 https://example.com/a",
+            "bmi 170 60 https://example.com/a",
+        ):
+            handled, save, reply = self._call(text)
+            self.assertFalse(handled, text)
+            save.assert_not_called()
+            reply.assert_not_called()
+
+    def test_addressed_ordinary_text_with_command_word_is_not_claimed(self):
+        handled, save, reply = self._call("寶可夢新片預告 https://youtu.be/abc", addressed=True)
+        self.assertFalse(handled)
+        save.assert_not_called()
 
     def test_library_commands_still_work(self):
         reply = mock.Mock()
@@ -88,12 +145,46 @@ class TestExtractUrls(unittest.TestCase):
     def test_fullwidth_punctuation_and_chinese_are_not_part_of_url(self):
         self.assertEqual(links.extract_urls("https://example.com/a，這個好看 快看"),
                          ["https://example.com/a"])
-        self.assertEqual(links.extract_urls("https://example.com/a這個好看"),
-                         ["https://example.com/a"])
         self.assertEqual(links.extract_urls("你看https://example.com/a。還有https://example.com/b！"),
                          ["https://example.com/a", "https://example.com/b"])
         self.assertEqual(links.extract_urls("（https://example.com/a）「https://example.com/b」"),
                          ["https://example.com/a", "https://example.com/b"])
+
+    def test_every_fullwidth_punctuation_ends_the_url(self):
+        for ch in "，。！？；：、（）「」『』【】《》…～\u3000":
+            self.assertEqual(links.extract_urls(f"https://example.com/a{ch}這個好看"),
+                             ["https://example.com/a"], repr(ch))
+
+    def test_chinese_in_path_or_query_is_kept_whole(self):
+        cases = {
+            "https://zh.wikipedia.org/wiki/臺灣":
+                "https://zh.wikipedia.org/wiki/臺灣",
+            "https://shopee.tw/現貨-保溫杯-i.123.456?sp_atk=abc 這個好看":
+                "https://shopee.tw/現貨-保溫杯-i.123.456?sp_atk=abc",
+            "這家不錯 https://www.google.com/maps/place/鼎泰豐/@25.03,121.56":
+                "https://www.google.com/maps/place/鼎泰豐/@25.03,121.56",
+            "https://example.com/a?q=貓&x=1":
+                "https://example.com/a?q=貓&x=1",
+            "https://zh.wikipedia.org/wiki/臺灣，這篇不錯":
+                "https://zh.wikipedia.org/wiki/臺灣",
+            "（https://zh.wikipedia.org/wiki/臺灣）":
+                "https://zh.wikipedia.org/wiki/臺灣",
+            "看 https://中文.tw/路徑 喔":
+                "https://中文.tw/路徑",
+        }
+        for text, expected in cases.items():
+            self.assertEqual(links.extract_urls(text), [expected], text)
+
+    def test_chinese_url_is_saved_whole(self):
+        reply = mock.Mock()
+        with mock.patch.object(links, "save_link", return_value=True) as save:
+            self.assertTrue(links.handle_link_command(
+                "tok", "https://shopee.tw/現貨-保溫杯-i.123.456?sp_atk=abc 這個好看", "太后", reply))
+        save.assert_called_once_with("太后", "https://shopee.tw/現貨-保溫杯-i.123.456?sp_atk=abc")
+
+    def test_bare_scheme_is_not_a_url(self):
+        self.assertEqual(links.extract_urls("網址開頭是 https:// 喔"), [])
+        self.assertEqual(links.extract_urls("https://。"), [])
 
     def test_trailing_halfwidth_punctuation_is_stripped(self):
         self.assertEqual(links.extract_urls("see https://example.com/a."), ["https://example.com/a"])

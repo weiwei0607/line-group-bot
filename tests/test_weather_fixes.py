@@ -20,10 +20,18 @@ from goal_tracker import TW_TZ  # noqa: E402
 FIXED_NOW = _dt.datetime(2026, 11, 23, 10, 0, tzinfo=TW_TZ)  # 週一
 
 
-class FakeDT(_dt.datetime):
-    @classmethod
-    def now(cls, tz=None):
-        return FIXED_NOW
+def fake_clock(now):
+    class _FakeDT(_dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+    return _FakeDT
+
+
+FakeDT = fake_clock(FIXED_NOW)
+SUN = _dt.datetime(2026, 11, 29, 10, 0, tzinfo=TW_TZ)  # 週日
+WED = _dt.datetime(2026, 11, 25, 10, 0, tzinfo=TW_TZ)  # 週三
+SAT = _dt.datetime(2026, 11, 28, 10, 0, tzinfo=TW_TZ)  # 週六
 
 
 class R:
@@ -55,7 +63,7 @@ class FakeNet:
 
     def __init__(self, wttr=None, owm=OWM_OK, geo=None):
         self.calls = []
-        self.wttr = wttr if wttr is not None else R(text="台北: ⛅️  +22°C\n")
+        self.wttr = wttr
         self.owm = owm
         self.geo = geo
 
@@ -68,7 +76,10 @@ class FakeNet:
         if "api.open-meteo.com" in url:
             return R(OM_OK)
         if "wttr.in" in url:
-            return self.wttr
+            if self.wttr is not None:
+                return self.wttr
+            loc = url.split("wttr.in/")[1].split("?")[0]
+            return R(text=f"{loc}: ⛅️  +22°C\n")
         raise AssertionError(f"unexpected url {url}")
 
     def urls(self):
@@ -80,7 +91,10 @@ class FakeNet:
 
 class WeatherCase(unittest.TestCase):
     def setUp(self):
-        p = mock.patch.object(weather, "datetime", FakeDT)
+        self.clock(FIXED_NOW)
+
+    def clock(self, now):
+        p = mock.patch.object(weather, "datetime", fake_clock(now))
         p.start()
         self.addCleanup(p.stop)
 
@@ -151,7 +165,7 @@ class TestExtractCity(WeatherCase):
 
     def test_time_word_does_not_form_city(self):
         # 「早上」+「海邊」不能拼出「上海」
-        self.assertIsNone(weather._extract_city("明天早上海邊天氣"))
+        self.assertEqual(weather._extract_city("明天早上海邊天氣"), "海邊")
 
 
 class TestGetWeatherV2(WeatherCase):
@@ -211,6 +225,139 @@ class TestGetWeatherV2(WeatherCase):
         out = weather.get_weather_v2("東京明天天氣")
         self.assertIn("11/24", out)
         self.assertEqual(net.geocode_names(), ["Tokyo"])
+
+
+# ── 複查 1：不在對照表的地點要照字面查，不能悄悄變成台北 ──
+class TestFreeTextPlace(WeatherCase):
+    def test_place_before_weather_is_kept(self):
+        cases = {
+            "屏東天氣": "屏東", "明天屏東天氣": "屏東", "屏東明天天氣": "屏東",
+            "澎湖天氣": "澎湖", "明天板橋天氣": "板橋", "後天板橋天氣": "板橋",
+            "明天雪梨天氣": "雪梨", "星期五墾丁天氣": "墾丁", "下禮拜三金門天氣": "金門",
+            "tokyo 天氣": "tokyo", "明天 New York 天氣": "New York",
+            "屏東的天氣如何": "屏東", "幫我查屏東天氣": "屏東", "請問澎湖明天天氣": "澎湖",
+            "小棉襖 苗栗天氣": "苗栗", "查一下南投的天氣": "南投", "明天早上澳門天氣": "澳門",
+            "明天日本天氣": "日本", "夏威夷天氣": "夏威夷", "那霸天氣": "那霸", "中和天氣": "中和",
+        }
+        for text, place in cases.items():
+            self.assertEqual(weather._extract_city(text), place, text)
+
+    def test_date_time_and_chat_words_are_never_places(self):
+        for t in ["星期五天氣", "明天早上天氣", "這禮拜天氣如何", "明天天氣", "下星期一天氣",
+                  "今天天氣好好喔", "昨天天氣", "這種天氣", "今天什麼天氣", "我們這邊天氣",
+                  "這幾天天氣", "連假天氣如何", "週末天氣", "毛毛那邊天氣", "好天氣",
+                  "欸欸你們覺得今天的天氣怎麼樣啊大家要不要出門", "天氣好熱屏東"]:
+            self.assertIsNone(weather._extract_city(t), t)
+
+    def test_no_place_guess_without_the_word_weather(self):
+        # 沒有「天氣」的句子不猜地名：「明天上班要帶傘嗎」不能去查「上班」
+        for t in ["明天放假嗎", "明天上班要帶傘嗎", "記得帶傘", "我忘記帶傘了",
+                  "等一下會下雨嗎", "冷氣溫度調低一點", "彰化明天會下雨嗎"]:
+            self.assertIsNone(weather._extract_city(t), t)
+
+    def test_no_date_looks_up_the_place_itself(self):
+        net = self.net()
+        out = weather.get_weather_v2("屏東天氣")
+        self.assertEqual(net.urls(), ["https://wttr.in/屏東?format=3&lang=zh&m"])
+        self.assertIn("屏東", out)
+        self.assertNotIn("台北", out)
+
+    def test_english_place(self):
+        net = self.net()
+        out = weather.get_weather_v2("tokyo 天氣")
+        self.assertEqual(net.urls(), ["https://wttr.in/tokyo?format=3&lang=zh&m"])
+        self.assertIn("tokyo", out)
+
+    def test_dated_looks_up_the_place_and_names_it(self):
+        for text, place, date in [("明天屏東天氣", "屏東", "11/24"), ("後天板橋天氣", "板橋", "11/25"),
+                                  ("明天雪梨天氣", "雪梨", "11/24"), ("星期五墾丁天氣", "墾丁", "11/27")]:
+            net = self.net(geo={"latitude": 22.5, "longitude": 120.5})
+            out = weather.get_weather_v2(text)
+            self.assertEqual(net.geocode_names(), [place], text)
+            om = [(p["latitude"], p["longitude"]) for u, p in net.calls if "//api.open-meteo.com" in u]
+            self.assertEqual(om, [(22.5, 120.5)], text)
+            self.assertIn(place, out, text)
+            self.assertIn(date, out, text)
+            self.assertNotIn("台北", out, text)
+
+    def test_resolved_name_is_shown(self):
+        # geocoder 模糊比對到別的地方時，回覆要看得出來
+        self.net(geo={"latitude": 35.75, "longitude": 139.7, "name": "板橋區", "country": "日本"})
+        out = weather.get_weather_v2("明天板橋天氣")
+        self.assertIn("板橋（板橋區・日本）", out)
+
+    def test_lookup_failure_says_not_found(self):
+        bad = R(text="Unknown location; please try ~0,0", status=200)
+        self.net(wttr=bad, geo=None)
+        self.assertEqual(weather.get_weather_v2("明天雪梨天氣"), "❌ 找不到「雪梨」的天氣資料")
+        self.net(wttr=bad)
+        self.assertEqual(weather.get_weather_v2("屏東天氣"), "❌ 找不到「屏東」的天氣資料")
+
+    def test_default_place_is_named(self):
+        for text in ["明天天氣", "星期五天氣", "明天會下雨嗎", "明天早上天氣", "彰化明天會下雨嗎"]:
+            net = self.net()
+            out = weather.get_weather_v2(text)
+            self.assertIn("台北", out, text)
+            self.assertEqual(net.geocode_names(), [], text)
+            om = [p["latitude"] for u, p in net.calls if "//api.open-meteo.com" in u]
+            self.assertEqual(om, [25.04], text)
+
+    def test_known_city_is_named(self):
+        self.net()
+        self.assertIn("高雄", weather.get_weather_v2("高雄明天會下雨嗎"))
+        self.assertIn("台中", weather.get_weather_v2("台中後天天氣"))
+        self.net(geo={"latitude": 35.68, "longitude": 139.69, "name": "東京", "country": "日本"})
+        out = weather.get_weather_v2("東京明天天氣")
+        self.assertIn("東京（日本）", out)
+
+
+# ── 複查 2：下星期X 是「下一個日曆週的那天」，不是一律加 7 ──
+class TestNextWeekOffset(WeatherCase):
+    def test_sunday_next_monday_is_tomorrow(self):
+        self.clock(SUN)
+        self.assertEqual(weather._parse_date_offset("下星期一天氣"), (1, "下週星期一"))
+        self.net()
+        out = weather.get_weather_v2("下星期一天氣")
+        self.assertIn("11/30（一）", out)
+        self.assertNotIn("超出", out)
+
+    def test_wednesday_next_monday(self):
+        self.clock(WED)
+        self.assertEqual(weather._parse_date_offset("下星期一天氣"), (5, "下週星期一"))
+        self.net()
+        self.assertIn("11/30（一）", weather.get_weather_v2("下星期一天氣"))
+
+    def test_sunday_next_wednesday_rain(self):
+        self.clock(SUN)
+        for t in ["下禮拜三台北會下雨嗎", "下個禮拜三會下雨嗎", "下週三會下雨嗎"]:
+            self.assertEqual(weather._parse_date_offset(t), (3, "下週星期三"), t)
+        self.net()
+        out = weather.get_weather_v2("下禮拜三台北會下雨嗎")
+        self.assertIn("12/02", out)
+        self.assertNotIn("超出", out)
+
+    def test_saturday_next_friday_is_last_day_in_range(self):
+        self.clock(SAT)
+        self.assertEqual(weather._parse_date_offset("下週五天氣"), (6, "下週星期五"))
+        self.net()
+        self.assertIn("12/04（五）", weather.get_weather_v2("下週五天氣"))
+
+    def test_monday_next_friday_out_of_range(self):
+        self.assertEqual(weather._parse_date_offset("下週五天氣"), (11, "下週星期五"))
+        net = self.net()
+        self.assertIn("超出7天預報範圍", weather.get_weather_v2("下週五天氣"))
+        self.assertEqual(net.calls, [])
+
+    def test_sunday_next_sunday_out_of_range(self):
+        self.clock(SUN)
+        self.assertEqual(weather._parse_date_offset("下週日天氣"), (7, "下週星期日"))
+        self.net()
+        self.assertIn("超出7天預報範圍", weather.get_weather_v2("下週日天氣"))
+
+    def test_this_week_unchanged(self):
+        self.clock(WED)
+        self.assertEqual(weather._parse_date_offset("星期五天氣"), (2, "本週星期五"))
+        self.assertEqual(weather._parse_date_offset("星期三天氣"), (0, "本週星期三"))
 
 
 # ── 3. wttr.in 回應檢查 ──────────────────────────────────

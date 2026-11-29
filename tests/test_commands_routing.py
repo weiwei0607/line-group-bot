@@ -240,7 +240,7 @@ class AddressedTests(RoutingBase):
         self.assertIn(out, (["<dispatch 倒數>"], ["<倒數>"]))
 
     def test_unaddressed_countdown_unchanged(self):
-        out = self.run_text("距離過年還有幾天")
+        out = self.run_text("距離12/25還有幾天")
         self.assertIn(out, (["<dispatch 倒數>"], ["<倒數>"]))
 
 
@@ -297,10 +297,37 @@ class SmallFixTests(RoutingBase):
         self.steal_everything().return_value = (None, None)
 
     def test_wake_me_up_is_not_a_rename(self):
-        for text in ("叫我起床", "叫我一下", "叫我 明天七點 起床"):
+        for text in ("叫我起床", "叫我一下", "叫我 明天七點 起床", "叫我一聲", "叫我吃飯", "叫我回家",
+                     "叫我起來", "叫我幫忙", "叫我去買菜", "叫我的時候大聲一點", "叫我幹嘛", "叫我 起床",
+                     "叫我一下 好嗎", "叫我寶貝好嗎", "叫我老公下班來接我一下", "叫我", "叫我 "):
             with self.subTest(text=text):
                 self.assertEqual(self.run_text(text), [])
         self.h["set_nickname"].assert_not_called()
+
+    def test_wake_me_up_addressed_goes_to_chat(self):
+        self.assertEqual(self.run_text("@小棉襖 叫我起床"), ["<對話>"])
+        self.h["set_nickname"].assert_not_called()
+
+    def test_rename_without_space_works(self):
+        for text, name in (("叫我小明", "小明"), ("@小棉襖 叫我小明", "小明"), ("叫我女王陛下", "女王陛下"),
+                           ("叫我Kevin", "Kevin"), ("叫我  阿嬤", "阿嬤")):
+            with self.subTest(text=text):
+                self.h["set_nickname"].reset_mock()
+                out = self.run_text(text)
+                self.h["set_nickname"].assert_called_once_with("U1", name)
+                self.assertIn(f"「{name}」", out[0])
+
+    def test_rename_with_several_words_gets_usage_hint(self):
+        for text in ("叫我 女王 陛下", "叫我 小明\n謝謝"):
+            with self.subTest(text=text):
+                out = self.run_text(text)
+                self.assertEqual(len(out), 1)
+                self.assertIn("叫我 暱稱", out[0])
+        self.h["set_nickname"].assert_not_called()
+
+    def test_wake_me_up_does_not_block_later_keyword_branches(self):
+        """不是改暱稱的句子要繼續往下比對，不能卡在暱稱分支。"""
+        self.assertEqual(self.run_text("叫我去加班"), ["<加班>"])
 
     def test_rename_with_space_still_works(self):
         out = self.run_text("叫我 阿明")
@@ -343,17 +370,79 @@ class SmallFixTests(RoutingBase):
         self.assertIn("BMI：20.2", self.run_text("BMI 165 55")[0])
 
     def test_did_you_set_goals_does_not_overwrite(self):
-        for text in ("設目標了嗎", "設目標了沒", "設目標了", "設目標要怎麼設？"):
+        """問句／語助詞／抱怨不是目標：不覆蓋目標，回格式提示。"""
+        for text in ("設目標了嗎", "設目標了沒", "設目標了", "設目標要怎麼設？", "設目標怎麼用",
+                     "設目標好難喔", "設目標了嗎？", "設目標好了沒", "設目標的格式是什麼"):
             with self.subTest(text=text):
-                self.assertEqual(self.run_text(text), [])
+                out = self.run_text(text)
+                self.assertEqual(len(out), 1)
+                self.assertIn("設目標：目標1 / 目標2", out[0])
         self.h["handle_set_goals"].assert_not_called()
 
     def test_set_goals_forms_still_work(self):
-        for text in ("設目標：讀英文 / 運動", "設目標 讀英文", "設目標讀英文", "設目標", "設目標\n1. 讀英文\n2. 運動"):
+        for text in ("設目標：讀英文 / 運動", "設目標 讀英文", "設目標讀英文", "設目標", "設目標\n1. 讀英文\n2. 運動",
+                     "設目標過年前瘦三公斤", "設目標每天運動30分鐘可以嗎", "設目標：了嗎", "設目標 怎麼煮飯學起來",
+                     "設目標好好吃飯", "設目標過年前完成"):
             with self.subTest(text=text):
                 self.h["handle_set_goals"].reset_mock()
                 self.assertEqual(self.run_text(text), ["<設目標>"])
                 self.h["handle_set_goals"].assert_called_once_with("毛毛", text)
+
+
+# ── 倒數：閒聊裡的「距離」「還有幾天」不算 ───────────────
+class CountdownTests(RoutingBase):
+    def setUp(self):
+        super().setUp()
+        self.steal_everything().return_value = (None, None)  # 只看 commands.py 自己的倒數分支
+
+    def test_chat_is_not_countdown(self):
+        for text in ("距離上次回家已經三個月了", "我們家距離車站很近", "還有幾天過年", "距離過年還有幾天"):
+            with self.subTest(text=text):
+                self.assertEqual(self.run_text(text), [])
+        with mock.patch.object(commands, "handle_leave", return_value="<請假>"):
+            self.assertEqual(self.run_text("年假還有幾天"), ["<請假>"])  # 照一般的請假關鍵字回覆
+        self.h["handle_countdown"].assert_not_called()
+
+    def test_countdown_commands(self):
+        for text in ("倒數 12/25", "倒數12/25", "倒數", "倒數計時開始", "距離12/25還有幾天",
+                     "12/25還有幾天", "距離 2026/12/25", "到 2026-12-25 還有幾天？"):
+            with self.subTest(text=text):
+                self.h["handle_countdown"].reset_mock()
+                self.assertEqual(self.run_text(text), ["<倒數>"])
+                self.h["handle_countdown"].assert_called_once_with(text)
+
+    def test_date_pattern_is_the_one_dispatch_uses(self):
+        self.assertEqual(commands._COUNTDOWN_DATE_RE.pattern, dispatch._DATE)
+
+
+# ── 等待翻譯輸入時，整句指令表的詞是要翻的內容 ───────────
+class PendingTranslateTests(RoutingBase):
+    def setUp(self):
+        super().setUp()
+        self.steal_everything().return_value = (None, None)
+        self.h["translate_text"] = mock.Mock(side_effect=lambda t, lang: f"<譯:{t}:{lang}>")
+        self.deleted = mock.Mock()
+        mock.patch.object(commands, "translate_text", self.h["translate_text"]).start()
+        mock.patch.object(commands, "translate_delete", self.deleted).start()
+
+    def test_pending_translation_wins_over_exact_table(self):
+        self.h["translate_get"].return_value = "ja"
+        for text in ("進度", "目標", "待辦", "額度", "打卡進度"):
+            with self.subTest(text=text):
+                self.deleted.reset_mock()
+                self.assertEqual(self.run_text(text), [f"<譯:{text}:ja>"])
+                self.deleted.assert_called_once_with("U1")
+        for name in ("handle_cycle_progress", "handle_view_goals", "handle_view_todos", "handle_checkin"):
+            self.h[name].assert_not_called()
+
+    def test_no_pending_translation_table_still_answers(self):
+        self.assertEqual(self.run_text("進度"), ["<進度>"])
+        self.assertEqual(self.run_text("打卡進度"), ["<進度>"])
+        self.h["translate_text"].assert_not_called()
+
+    def test_state_only_looked_up_for_table_words(self):
+        self.run_text("查電影 乘風破浪")
+        self.h["translate_get"].assert_not_called()
 
 
 if __name__ == "__main__":

@@ -65,12 +65,27 @@ _WEEKDAY_RE = re.compile(
 )
 
 # _extract_city 找城市前要先拿掉的日期／時段詞
+_WEEKDAY_TAIL = r"(?:[一二三四五六日末1234567]|天(?!氣(?!溫)))"
 _DATE_WORDS_RE = re.compile(
     r"小棉襖|" + _DAY_WORD_PATTERN +
-    r"|(?:下個?|這個?|本|上個?)?(?:星期|禮拜|礼拜|週|周)(?:[一二三四五六日末1234567]|天(?!氣(?!溫)))?"
+    r"|(?:下個?|這個?|本|上個?)(?:星期|禮拜|礼拜|週|周)" + _WEEKDAY_TAIL + r"?"
+    r"|(?:星期|禮拜|礼拜)" + _WEEKDAY_TAIL + r"?"
+    r"|[週周]" + _WEEKDAY_TAIL +
     r"|拜[一二三四五六]"
     r"|早上|上午|中午|下午|晚上|傍晚|半夜|凌晨|清晨|白天"
 )
+
+# 「XX天氣」的 XX 裡不算地名、可以直接丟掉的字
+_PLACE_NOISE_RE = re.compile(
+    r"請問|幫我查|幫忙查|幫我看|幫我|查一下|看一下|問一下|查詢|想知道|想問|告訴我|一下"
+    r"|那邊|那裡|這邊|這裡|外面|戶外|室外|目前|最近|近期|未來|之後"
+    r"|這幾天|這陣子|幾天|昨天|昨晚|前天|今晚|今早|明早|明晚|當天|那天|這天|夜晚|晚間|夜間|早晨"
+    r"|假日|連假|過年|春節|中秋節?|端午節?|跨年|聖誕節?|元旦|國慶|清明"
+    r"|下個?月|這個?月|月底|年底|今年|明年"
+    r"|這種|那種|這個|那個|什麼|甚麼|怎麼樣|怎麼|怎樣|如何"
+)
+_PLACE_RUN_RE = re.compile(r"[\u4e00-\u9fff]+|[A-Za-z]+(?:[ -][A-Za-z]+)*")
+_NOT_PLACE_RE = re.compile(r"[我你妳您他她它誰咱]|大家|覺得|[說問講]$")
 
 
 def _parse_date_offset(text: str, anywhere: bool = False) -> tuple[int, str] | None:
@@ -100,7 +115,9 @@ def _parse_date_offset(text: str, anywhere: bool = False) -> tuple[int, str] | N
             diff = (target - today) % 7
             is_next = bool(m.group(1))
             if is_next:
-                offset = diff + 7
+                # 下一個日曆週的那天：先走到下週一，再加到星期X。
+                # 不能用 diff + 7，那樣永遠 >= 7，週日問「下星期一」也會被說超出範圍
+                offset = (7 - today) + target
             else:
                 offset = diff
             name = _WEEKDAY_NAMES[target]
@@ -109,8 +126,8 @@ def _parse_date_offset(text: str, anywhere: bool = False) -> tuple[int, str] | N
     return None
 
 
-def _geocode_city(city_en: str) -> tuple[float, float] | None:
-    """用 Open-Meteo Geocoding API 查城市座標"""
+def _geocode_place(city_en: str) -> tuple[float, float, str, str] | None:
+    """用 Open-Meteo Geocoding API 查城市，回傳 (緯度, 經度, 查到的地名, 國家)"""
     try:
         r = requests.get(
             "https://geocoding-api.open-meteo.com/v1/search",
@@ -120,10 +137,18 @@ def _geocode_city(city_en: str) -> tuple[float, float] | None:
         data = r.json()
         results = data.get("results")
         if results:
-            return results[0]["latitude"], results[0]["longitude"]
+            top = results[0]
+            return (top["latitude"], top["longitude"],
+                    str(top.get("name") or ""), str(top.get("country") or ""))
     except Exception as _exc:
         logger.warning("Geocoding failed: %s", _exc)
     return None
+
+
+def _geocode_city(city_en: str) -> tuple[float, float] | None:
+    """用 Open-Meteo Geocoding API 查城市座標"""
+    found = _geocode_place(city_en)
+    return (found[0], found[1]) if found else None
 
 
 def _get_om_forecast(lat=25.04, lon=121.53):
@@ -363,7 +388,7 @@ def _fetch_wttr_line(location: str) -> str | None:
 
 
 def get_weather(text):
-    # 認不得的地點一律當台北（不把「星期五」「早上」這種字拿去查）
+    # 句子裡沒有地點才當台北
     city = _extract_city(text) or "台北"
 
     # 台灣城市用 wttr.in（穩定）
@@ -972,13 +997,43 @@ def _extract_city(text: str) -> str | None:
     for c in TW_CITIES:
         if c in text:
             return c
-    # 先拿掉日期／時段詞，剩下的字裡有認得的城市才算；
-    # 認不得就回 None（呼叫端當台北），不把「星期五」「早上」拿去當地名查
+    # 先拿掉日期／時段詞，不把「星期五」「早上」拿去當地名查
     rest = _DATE_WORDS_RE.sub(" ", text)
     found = [(rest.find(c), -len(c), c) for c in _CITY_MAP if c in rest]
     if found:
         return min(found)[2]
-    return None
+    return _free_text_place(rest)
+
+
+def _free_text_place(rest: str) -> str | None:
+    """「屏東天氣」「tokyo 天氣」：不在對照表的地名，照字面拿去查。
+
+    只看「天氣」前面的字，而且拿掉雜字後要剛好剩一段 2~6 個中文字（或一個英文地名）。
+    沒有「天氣」兩個字的句子不猜（「明天上班要帶傘嗎」不能去查「上班」）。
+    """
+    if "天氣" not in rest:
+        return None
+    before = _PLACE_NOISE_RE.sub(" ", rest.split("天氣", 1)[0])
+    runs = []
+    for run in _PLACE_RUN_RE.findall(before):
+        run = re.sub(r"^[查看問去在到]+|的+$", "", run)
+        if len(run) >= 2:
+            runs.append(run)
+    if len(runs) != 1:
+        return None
+    place = runs[0]
+    if len(place) > (20 if place.isascii() else 6):
+        return None
+    if _NOT_PLACE_RE.search(place) or any(m in place for m in MEMBERS):
+        return None
+    return place
+
+
+def _dated_weather_reply(text: str, place: str, offset: int, desc: str, lat, lon) -> str:
+    # 回覆一定帶地名：沒講地點時是預設的台北，要讓人看得出是哪裡的預報
+    if any(k in text for k in ["下雨", "會不會", "帶傘", "雨"]):
+        return f"📍 {place}\n{_format_om_rain_check(offset, desc, lat, lon)}"
+    return f"🌡 {place} {desc}天氣\n\n{_format_om_weather(offset, desc, lat, lon)}"
 
 
 def get_weather_v2(text: str) -> str:
@@ -995,12 +1050,14 @@ def get_weather_v2(text: str) -> str:
         # 海外城市（非台灣）→ 先用 geocoding 找座標，再用 Open-Meteo 詳細預報
         if city and city not in TW_CITIES:
             city_en = _city_to_en(city)
-            coords = _geocode_city(city_en)
-            if coords:
-                lat, lon = coords
-                if any(k in text for k in ["下雨", "會不會", "帶傘", "雨"]):
-                    return _format_om_rain_check(offset, desc, lat, lon)
-                return f"🌡 {desc}天氣\n\n{_format_om_weather(offset, desc, lat, lon)}"
+            found = _geocode_place(city_en)
+            if found:
+                lat, lon, name, country = found
+                # geocoder 是模糊比對，把實際查到的地名也寫出來
+                extra = "・".join(dict.fromkeys(
+                    p for p in (name, country) if p and p not in (city, city_en)))
+                place = f"{city}（{extra}）" if extra else city
+                return _dated_weather_reply(text, place, offset, desc, lat, lon)
             # geocoding 失敗則 fallback wttr.in
             try:
                 body = _fetch_wttr_line(city_en)
@@ -1012,9 +1069,7 @@ def get_weather_v2(text: str) -> str:
 
         # 台灣城市 + 日期 → Open-Meteo（使用該城市座標）
         lat, lon = _TW_COORDS.get(city, (25.04, 121.53))
-        if any(k in text for k in ["下雨", "會不會", "帶傘", "雨"]):
-            return _format_om_rain_check(offset, desc, lat, lon)
-        return f"🌡 {desc}天氣\n\n{_format_om_weather(offset, desc, lat, lon)}"
+        return _dated_weather_reply(text, city or "台北", offset, desc, lat, lon)
 
     # 無日期，維持原有邏輯
     if not city:

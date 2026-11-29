@@ -26,6 +26,7 @@ from goal_tracker import (
     SheetsUnavailable,
     _checkin_matches_goal,
     _goal_checked_days,
+    _split_goals,
 )
 from utils import call_gemini
 from config import MEMBERS
@@ -74,7 +75,8 @@ def handle_last_cycle():
 
 def parse_goals(text_after_prefix):
     text = re.sub(r'^\d+[.、]\s*', '', text_after_prefix.strip(), flags=re.MULTILINE)
-    parts = re.split(r'[\n/、；;]+', text)
+    # 目標裡的網址不能被「/」切成好幾個目標
+    parts = _split_goals(text, r'[\n/、；;]+')
     return [p.strip() for p in parts if p.strip()][:5]
 
 

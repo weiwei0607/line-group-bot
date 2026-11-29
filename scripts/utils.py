@@ -177,17 +177,21 @@ def call_ai(prompt: str, max_tokens: int = 800, system: str | None = None) -> st
         return None
     if system:
         prompt = f"{system}\n\n{prompt}"
-    return call_gemini(prompt, timeout=int(min(12, remaining)))
+    return call_gemini(prompt, timeout=int(min(12, remaining)), budget=remaining)
 
 
 # ─── Gemini ───────────────────────────────────────────────
 
-def call_gemini(prompt: str, timeout: int = 12) -> str | None:
+_GEMINI_MIN_ATTEMPT = 3  # 預算剩不到這麼多秒就不再重試 Gemini
+
+
+def call_gemini(prompt: str, timeout: int = 12, budget: float | None = None) -> str | None:
     """呼叫 Gemini 2.5 Flash，回傳文字或 None。
 
     最多 2 次嘗試，且只對 5xx／逾時／連線錯誤重試；429 與其他 4xx 直接放棄
     （額度用完重試只會更快燒光每分鐘額度）。失敗 log 帶原始回應，Telegram 告警 30 分鐘去重。
     金鑰放 header（x-goog-api-key），不放 URL；例外只記類別名稱（requests 的錯誤字串會帶完整 URL）。
+    budget：整個函式（含重試與中間的 sleep）最多可用的秒數；None＝不限（每次嘗試各用 timeout）。
     """
     key = os.environ.get("GEMINI_API_KEY", "")
     if not key:
@@ -200,14 +204,27 @@ def call_gemini(prompt: str, timeout: int = 12) -> str | None:
         # 回應本文萬一回顯金鑰也遮掉
         return (resp.text or "").replace(key, "***")[:200]
 
+    t0 = _time.time() if budget is not None else 0.0
+
+    def _left() -> float:
+        return budget - (_time.time() - t0)
+
+    def _can_retry() -> bool:
+        # 重試前要 sleep 1 秒；扣掉後剩太少就放棄，不然 call_ai 的總時限會被撐破
+        if budget is None or _left() - 1 >= _GEMINI_MIN_ATTEMPT:
+            return True
+        logging.warning("call_gemini: budget %.1fs exhausted, skip retry", budget)
+        return False
+
     for attempt in range(2):
+        attempt_timeout = timeout if budget is None else max(1, min(timeout, _left()))
         try:
             resp = requests.post(
                 url, headers={"x-goog-api-key": key},
-                json={"contents": [{"parts": [{"text": prompt}]}]}, timeout=timeout)
+                json={"contents": [{"parts": [{"text": prompt}]}]}, timeout=attempt_timeout)
         except (requests.Timeout, requests.ConnectionError) as exc:
             logging.warning("call_gemini attempt %s network error: %s", attempt + 1, type(exc).__name__)
-            if attempt == 0:
+            if attempt == 0 and _can_retry():
                 _time.sleep(1)
                 continue
             alert_once("gemini_net", f"call_gemini 連不上：{type(exc).__name__}")
@@ -219,7 +236,7 @@ def call_gemini(prompt: str, timeout: int = 12) -> str | None:
         if not resp.ok:
             raw = _body(resp)
             logging.warning("call_gemini HTTP %s: %s", resp.status_code, raw)
-            if resp.status_code >= 500 and attempt == 0:
+            if resp.status_code >= 500 and attempt == 0 and _can_retry():
                 _time.sleep(1)
                 continue
             alert_once(f"gemini_{resp.status_code}", f"call_gemini HTTP {resp.status_code}：{raw}")

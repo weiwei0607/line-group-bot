@@ -123,10 +123,15 @@ class GuardCounterExampleTests(unittest.TestCase):
             return api_helpers.pre_llm_guard(text, now=self.NOW)
 
     def test_other_dates_are_not_answered_with_today(self):
-        for t in ("毛毛生日是幾號", "聖誕節是星期幾", "我們下禮拜幾聚餐比較好",
-                  "你覺得尾牙辦幾號大家比較有空", "明天星期幾", "今天毛毛生日是幾號",
-                  "小棉襖 聖誕節是星期幾", "幫我想明天的日期怎麼排"):
+        for t in ("毛毛生日是幾號", "我們下禮拜幾聚餐比較好",
+                  "你覺得尾牙辦幾號大家比較有空", "今天毛毛生日是幾號",
+                  "幫我想明天的日期怎麼排"):
             self.assertIsNone(self.g(t), t)
+        # 能算出來的日子由程式回答那一天（不是回今天，也不丟給 LLM 編）
+        for t, want in (("聖誕節是星期幾", "聖誕節是 2026年12月25日 星期五"),
+                        ("小棉襖 聖誕節是星期幾", "聖誕節是 2026年12月25日 星期五"),
+                        ("明天星期幾", "明天是 2026年11月24日 星期二")):
+            self.assertTrue(self.g(t).startswith(want), (t, self.g(t)))
 
     def test_today_date_questions_still_answered(self):
         for t in ("今天幾號", "今天是幾號？", "今天星期幾", "今天到底禮拜幾啊", "今日幾月幾號",
@@ -156,6 +161,152 @@ class GuardCounterExampleTests(unittest.TestCase):
             out = self.g(t)
             self.assertIsNotNone(out, t)
             self.assertIn("查不到", out, t)
+
+
+# ─── 2b. 今天以外的日期題：程式算，不給 LLM 編 ─────────────
+
+class OtherDateGuardTests(unittest.TestCase):
+    SUN = datetime.datetime(2026, 11, 29, 12, 0, tzinfo=utils.TW_TZ)   # 星期日
+    WED = datetime.datetime(2026, 12, 2, 9, 30, tzinfo=utils.TW_TZ)    # 星期三
+    LIVE = "即時資訊"
+
+    # 審查列出的 17 句：main 會攔（但一律回今天），收緊後漏給 LLM
+    COMPUTED_SUN = {
+        "明天幾號": "明天是 2026年11月30日 星期一",
+        "明天星期幾": "明天是 2026年11月30日 星期一",
+        "昨天是幾號": "昨天是 2026年11月28日 星期六",
+        "後天禮拜幾": "後天是 2026年12月1日 星期二",
+        "今天應該是幾號": "今天是 2026年11月29日 星期日",
+        "下週五是幾號": "下週五是 2026年12月4日 星期五",
+        "下禮拜一是幾號": "下週一是 2026年11月30日 星期一",
+        "這週六是幾號": "這週六是 2026年11月28日 星期六",
+        "12/25是星期幾": "12/25是 2026年12月25日 星期五",
+        "聖誕節是星期幾": "聖誕節是 2026年12月25日 星期五",
+        "聖誕節是幾號": "聖誕節是 2026年12月25日 星期五",
+        "跨年是星期幾": "跨年是 2026年12月31日 星期四",
+        "月底是星期幾": "月底是 2026年11月30日 星期一",
+        # 農曆：查 festivals.py 的對照表；今年的過了就連下一次一起給
+        "端午節幾號": "端午節是 2026年6月19日 星期五（已經過了），下一次是 2027年6月9日 星期三",
+        "過年是幾號": "春節是 2026年2月17日 星期二（已經過了），下一次是 2027年2月6日 星期六",
+        "今年春節是幾月幾號": "春節是 2026年2月17日 星期二",
+    }
+    COMPUTED_WED = {
+        "明天幾號": "明天是 2026年12月3日 星期四",
+        "明天星期幾": "明天是 2026年12月3日 星期四",
+        "昨天是幾號": "昨天是 2026年12月1日 星期二",
+        "後天禮拜幾": "後天是 2026年12月4日 星期五",
+        "今天應該是幾號": "今天是 2026年12月2日 星期三",
+        "下週五是幾號": "下週五是 2026年12月11日 星期五",
+        "下禮拜一是幾號": "下週一是 2026年12月7日 星期一",
+        "這週六是幾號": "這週六是 2026年12月5日 星期六",
+        "12/25是星期幾": "12/25是 2026年12月25日 星期五",
+        "聖誕節是星期幾": "聖誕節是 2026年12月25日 星期五",
+        "聖誕節是幾號": "聖誕節是 2026年12月25日 星期五",
+        "跨年是星期幾": "跨年是 2026年12月31日 星期四",
+        "月底是星期幾": "月底是 2026年12月31日 星期四",
+        "端午節幾號": "端午節是 2026年6月19日 星期五（已經過了），下一次是 2027年6月9日 星期三",
+        "過年是幾號": "春節是 2026年2月17日 星期二（已經過了），下一次是 2027年2月6日 星期六",
+        "今年春節是幾月幾號": "春節是 2026年2月17日 星期二",
+    }
+
+    def g(self, text, now):
+        with mock.patch.object(api_helpers, "fetch_news", return_value="NEWS"):
+            return api_helpers.pre_llm_guard(text, now=now)
+
+    def _check(self, table, now, today_str):
+        for t, want in table.items():
+            out = self.g(t, now)
+            self.assertIsNotNone(out, t)
+            self.assertTrue(out.startswith(want), (t, out))
+            self.assertIn("📅", out, t)
+            # 每一則都帶今天的日期當基準
+            self.assertIn(today_str, out, t)
+
+    def test_seventeen_review_sentences_on_a_sunday(self):
+        self.assertEqual(len(self.COMPUTED_SUN), 16)
+        self._check(self.COMPUTED_SUN, self.SUN, "今天是 2026年11月29日 星期日")
+        self.assertIn(self.LIVE, self.g("今天樂透開幾號", self.SUN))
+
+    def test_seventeen_review_sentences_mid_week(self):
+        self.assertEqual(len(self.COMPUTED_WED), 16)
+        self._check(self.COMPUTED_WED, self.WED, "今天是 2026年12月2日 星期三")
+        self.assertIn(self.LIVE, self.g("今天樂透開幾號", self.WED))
+
+    def test_lottery_numbers_are_live_info_not_a_date(self):
+        for t in ("今天樂透開幾號", "威力彩開幾號", "大樂透號碼是多少"):
+            out = self.g(t, self.SUN)
+            self.assertIn(self.LIVE, out, t)
+            self.assertNotIn("📅", out, t)
+
+    def test_week_answers_state_the_week_convention(self):
+        # 「這週六」在星期日問有兩種算法，所以回覆裡寫明一週從星期一算、是哪一週
+        out = self.g("這週六是幾號", self.SUN)
+        self.assertIn("11/23", out)
+        self.assertIn("11/29", out)
+        self.assertIn("星期一", out)
+        self.assertTrue(self.g("星期五是幾號", self.SUN).startswith("最近的星期五是 2026年12月4日 星期五"))
+        self.assertTrue(self.g("星期日是幾號", self.SUN).startswith("最近的星期日是 2026年11月29日 星期日"))
+        self.assertTrue(self.g("上禮拜三是幾號", self.WED).startswith("上週三是 2026年11月25日 星期三"))
+        self.assertTrue(self.g("下下週一是幾號", self.WED).startswith("下下週一是 2026年12月14日 星期一"))
+
+    def test_more_computable_subjects(self):
+        for t, want in (
+            ("大後天是幾號", "大後天是 2026年12月2日 星期三"),
+            ("前天星期幾", "前天是 2026年11月27日 星期五"),
+            ("你知道明天星期幾嗎", "明天是 2026年11月30日 星期一"),
+            ("@小棉襖 明天幾號？", "明天是 2026年11月30日 星期一"),
+            ("12月25日是星期幾", "12/25是 2026年12月25日 星期五"),
+            ("2027/1/1是星期幾", "1/1是 2027年1月1日 星期五"),
+            ("明年12/25是禮拜幾", "12/25是 2027年12月25日 星期六"),
+            ("1/1是星期幾", "1/1是 2026年1月1日 星期四（已經過了），下一次是 2027年1月1日 星期五"),
+            ("元旦是星期幾", "元旦是 2026年1月1日 星期四（已經過了），下一次是 2027年1月1日 星期五"),
+            ("明年國慶日是星期幾", "國慶日是 2027年10月10日 星期日"),
+            ("情人節是幾號", "情人節是 2026年2月14日 星期六（已經過了），下一次是 2027年2月14日 星期日"),
+            ("下個月底是幾號", "下個月底是 2026年12月31日 星期四"),
+            ("明年中秋節是幾號", "中秋節是 2027年9月15日 星期三"),
+            ("中秋節是哪一天", "中秋節是 2026年9月25日 星期五（已經過了），下一次是 2027年9月15日 星期三"),
+            ("母親節是幾號", "母親節是 2026年5月10日 星期日（已經過了），下一次是 2027年5月9日 星期日"),
+        ):
+            out = self.g(t, self.SUN)
+            self.assertIsNotNone(out, t)
+            self.assertTrue(out.startswith(want), (t, out))
+
+    def test_movable_dates_without_a_table_get_the_fixed_reply(self):
+        # 對照表沒有的年份、沒有表的節氣／節日：不算、不給 LLM，回固定句
+        for t, name in (("清明節是幾號", "清明節"), ("冬至是星期幾", "冬至"),
+                        ("2040年中秋節是幾號", "中秋節"), ("去年端午節是幾號", "端午節")):
+            out = self.g(t, self.SUN)
+            self.assertIsNotNone(out, t)
+            self.assertTrue(out.startswith("今天是 2026年11月29日 星期日"), (t, out))
+            self.assertIn(name, out, t)
+            self.assertIn("不敢亂猜", out, t)
+            self.assertNotRegex(out.split("\n", 1)[1], r"\d+月\d+日", t)
+
+    def test_fixed_reply_when_festival_table_cannot_be_loaded(self):
+        with mock.patch.dict(sys.modules, {"festivals": None}):
+            out = self.g("端午節幾號", self.SUN)
+        self.assertTrue(out.startswith("今天是 2026年11月29日 星期日"), out)
+        self.assertIn("不敢亂猜", out)
+
+    def test_impossible_dates_are_not_invented(self):
+        for t in ("2/30是星期幾", "13/1是星期幾"):
+            self.assertIsNone(self.g(t, self.SUN), t)
+
+    def test_chat_counter_examples_still_reach_the_llm(self):
+        # 審查的 6 句閒聊 + 不是在跟 bot 要日曆事實的句子
+        for now in (self.SUN, self.WED):
+            for t in ("我買了幾張股票", "下禮拜幾聚餐", "你覺得我該買股票嗎", "今天毛毛生日是幾號",
+                      "我們約幾號吃飯", "你喜歡星期幾",
+                      "毛毛生日是幾號", "我們下禮拜幾聚餐比較好", "太后買了幾張股票",
+                      "月底幾號發薪水", "聖誕節幾號要交換禮物", "過年我們約幾號回去",
+                      "明天幾號的票比較便宜", "幫我想明天的日期怎麼排", "明天是星期一嗎",
+                      "下週五我們約幾號", "我最討厭星期一"):
+                self.assertIsNone(self.g(t, now), t)
+
+    def test_today_questions_keep_the_original_reply(self):
+        for t in ("今天幾號", "今天星期幾", "星期幾", "今天到底幾號了", "今天不知道是幾號了",
+                  "今天好像是幾號來著"):
+            self.assertEqual(self.g(t, self.SUN), "今天是 2026年11月29日 星期日（台北時間） 📅", t)
 
 
 # ─── 3. smart_translate ───────────────────────────────────

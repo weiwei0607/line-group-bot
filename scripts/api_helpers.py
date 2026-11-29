@@ -1127,9 +1127,13 @@ _FIXED_LLM_ERROR = "剛剛連不上腦袋 😵 晚點再 @ 我一次吧"
 # 單一個「幾」不算問句特徵（「買了幾張股票」「下禮拜幾聚餐」都會中），要帶單位
 _Q_MARK = r"[嗎呢？?]|是什麼|是啥|是多少|多少|幾(?:點|塊|元|分|比|億|萬)"
 _DATE_WORD = r"(?:幾月幾[日號]|幾號|星期幾|禮拜幾|週幾)"
-# 要點名「今天／現在」，中間只允許虛字或月份；「今天毛毛生日是幾號」「聖誕節是星期幾」不是在問今天
+# 主詞和「幾號／星期幾」之間只允許虛字、語氣副詞（「今天應該是幾號」算，
+# 「今天毛毛生日是幾號」「下週五我們約幾號」中間有別的主詞或動詞，不算在問日曆）
+_GAP_WORDS = (r"是|的|到底|究竟|已經|應該|大概|好像|可能|也許|不是|不知道|不曉得"
+              r"|又|都|才|還|就|真的|其實|啊|欸|[\s，,、]")
+# 要點名「今天／現在」；中間另外允許月份（「今天是11月幾號」）
 _RE_DATE_Q = re.compile(
-    r"(?:今天|今日|現在)(?:是|的|到底|究竟|已經|[\s，,]|(?:\d{1,2}|[一二三四五六七八九十]{1,2})月)*"
+    r"(?:今天|今日|現在)(?:" + _GAP_WORDS + r"|(?:\d{1,2}|[一二三四五六七八九十]{1,2})月)*"
     r"(?:" + _DATE_WORD + r"|日期)"
 )
 # 沒講「今天」時，整句（去掉點名）只有這個問題才當成在問今天
@@ -1150,6 +1154,150 @@ _RE_LIVE_Q = re.compile(
 )
 
 
+# ─── 今天以外的日期題 ─────────────────────────────────────
+# 「明天幾號」「下週五是幾號」「聖誕節是星期幾」這種題目 LLM 很會編，
+# 能從今天算出來的由程式算；農曆／每年不同的節日只查 festivals.py 的對照表，查不到就明說不猜。
+_DATE_GAP = r"(?:" + _GAP_WORDS + r"|那天|當天|會|在|落在)*"
+# 問句要在這裡結束（或接標點）；「月底幾號發薪水」「聖誕節幾號要交換禮物」不是在問日曆
+_DATE_TAIL = r"(?:[了啊呀呢嗎喔哦啦耶]|來著)*(?=\W|$)"
+_YEAR_WORDS = {"今年": 0, "明年": 1, "後年": 2, "去年": -1, "前年": -2}
+_YEAR_PREFIX = r"(今年|明年|後年|去年|前年|(?:19|20)\d\d\s*[年/]?)?\s*的?"
+_WD_CHARS = "一二三四五六日"
+_REL_DAYS = {"明天": 1, "明日": 1, "後天": 2, "大後天": 3, "昨天": -1, "昨日": -1, "前天": -2, "大前天": -3}
+_RE_REL_DAY_Q = re.compile(r"(大後天|大前天|後天|前天|明天|明日|昨天|昨日)" + _DATE_GAP + _DATE_WORD + _DATE_TAIL)
+_RE_WEEKDAY_Q = re.compile(
+    r"(這個?|本|下下個?|下個?|上個?)?(?:週|周|禮拜|星期)([一二三四五六日天])"
+    + _DATE_GAP + r"(?:幾月幾[日號]|幾號)" + _DATE_TAIL
+)
+_RE_MD_Q = re.compile(
+    r"(?<![\d/])" + _YEAR_PREFIX + r"(\d{1,2})[/月](\d{1,2})[日號]?"
+    + _DATE_GAP + r"(?:星期幾|禮拜幾|週幾)" + _DATE_TAIL
+)
+_RE_MONTH_END_Q = re.compile(r"(下個?)?(?:這個?|本)?月底" + _DATE_GAP + _DATE_WORD + _DATE_TAIL)
+# 國曆固定日期的節日：每年同一天，可以直接算星期
+_SOLAR_DAYS = {
+    "元旦": (1, 1), "情人節": (2, 14), "和平紀念日": (2, 28), "婦女節": (3, 8), "白色情人節": (3, 14),
+    "兒童節": (4, 4), "勞動節": (5, 1), "父親節": (8, 8), "教師節": (9, 28), "國慶日": (10, 10),
+    "光復節": (10, 25), "萬聖節": (10, 31), "平安夜": (12, 24), "聖誕節": (12, 25), "跨年": (12, 31),
+}
+# festivals._LUNAR_FESTIVALS 裡有的農曆節日（名稱要和那張表一致）
+_LUNAR_DAYS = ("除夕", "春節", "元宵節", "端午節", "七夕", "中元節", "中秋節", "重陽節")
+# 每年日期不同、這裡也沒有對照表的：一律回固定句，不算
+_NO_TABLE_DAYS = ("清明節", "冬至", "小年夜", "復活節", "感恩節")
+_HOLIDAY_ALIASES = {
+    "西洋情人節": "情人節", "二二八": "和平紀念日", "228": "和平紀念日", "國慶": "國慶日",
+    "雙十節": "國慶日", "雙十": "國慶日", "聖誕夜": "平安夜", "聖誕": "聖誕節", "耶誕節": "聖誕節",
+    "耶誕": "聖誕節", "跨年夜": "跨年",
+    "過年": "春節", "農曆新年": "春節", "農曆過年": "春節", "農曆年": "春節", "大年初一": "春節",
+    "大年夜": "除夕", "元宵": "元宵節", "端午": "端午節", "七夕情人節": "七夕", "中元": "中元節",
+    "中秋": "中秋節", "重陽": "重陽節", "清明": "清明節",
+}
+_RE_HOLIDAY_Q = re.compile(
+    _YEAR_PREFIX + "("
+    + "|".join(sorted(map(re.escape, [*_SOLAR_DAYS, *_LUNAR_DAYS, *_NO_TABLE_DAYS, "母親節", *_HOLIDAY_ALIASES]),
+                      key=len, reverse=True))
+    + ")" + _DATE_GAP + r"(?:" + _DATE_WORD + r"|哪一天|哪天|什麼時候|何時)" + _DATE_TAIL
+)
+_RE_LOTTERY_Q = re.compile(r"(?:樂透|威力彩|今彩|大福彩|發票).{0,4}(?:開幾號|開什麼|開獎|幾號|號碼)")
+_LIVE_INFO_MSG = ("這種即時資訊（股價、比分、票房、匯率、上映日）我查不到，不敢亂講 🙏 "
+                  "匯率和金價可以直接打「匯率」「金價」，其他請查官方來源")
+
+
+def _fmt_day(d) -> str:
+    return f"{d.year}年{d.month}月{d.day}日 星期{_WD_CHARS[d.weekday()]}"
+
+
+def _holiday_lookup(name):
+    """回 lookup(year) -> date | None；查不到表就一律回 None（交給固定句，不自己算農曆）。"""
+    from datetime import date
+    if name in _SOLAR_DAYS:
+        month, day = _SOLAR_DAYS[name]
+        return lambda year: date(year, month, day)
+    try:
+        import festivals
+        if name == "母親節":
+            return festivals._mothers_day  # 五月第二個星期日，festivals.py 既有的規則
+        if name in _LUNAR_DAYS:
+            table = {(k[:4], v): k for k, v in festivals._LUNAR_FESTIVALS.items()}
+            return lambda year: date.fromisoformat(table[(str(year), name)]) if (str(year), name) in table else None
+    except Exception as exc:
+        logger.warning("festival table unavailable: %s", type(exc).__name__)
+    return lambda year: None
+
+
+def _yearly_dates(year_word, today, lookup) -> list:
+    """有講年份就回那一年；沒講就回今年的，今年的已經過了再補下一年的。"""
+    try:
+        if year_word:
+            year_word = year_word.strip()
+            year = today.year + _YEAR_WORDS[year_word] if year_word in _YEAR_WORDS else int(year_word[:4])
+            d = lookup(year)
+            return [d] if d else []
+        d = lookup(today.year)
+        if d is None:
+            return []
+        nxt = lookup(today.year + 1) if d < today else None
+        return [d, nxt] if nxt else [d]
+    except ValueError:  # 2/30、13/1 這種不存在的日子
+        return []
+
+
+def _answer_other_date(text: str, now):
+    """主詞是今天以外的日子時的固定回答；不是這類問題回 None。"""
+    from datetime import date
+    from utils import today_line
+    today = now.date()
+    today_note = f"\n今天是 {today_line(now)}"
+
+    def _yearly(label, dates, year_word):
+        out = f"{label}是 {_fmt_day(dates[0])}"
+        if len(dates) > 1:
+            out += f"（已經過了），下一次是 {_fmt_day(dates[1])}"
+        elif not year_word and dates[0] < today:
+            out += "（已經過了）"
+        return f"{out} 📅{today_note}"
+
+    m = _RE_REL_DAY_Q.search(text)
+    if m:
+        return f"{m.group(1)}是 {_fmt_day(today + timedelta(days=_REL_DAYS[m.group(1)]))} 📅{today_note}"
+
+    m = _RE_WEEKDAY_Q.search(text)
+    if m:
+        scope, wd = m.group(1) or "", _WD_CHARS.index(m.group(2).replace("天", "日"))
+        if not scope:
+            d = today + timedelta(days=(wd - today.weekday()) % 7)
+            return f"最近的星期{_WD_CHARS[wd]}是 {_fmt_day(d)} 📅{today_note}"
+        weeks = 2 if scope.startswith("下下") else 1 if scope.startswith("下") else -1 if scope.startswith("上") else 0
+        monday = today - timedelta(days=today.weekday()) + timedelta(weeks=weeks)
+        sunday = monday + timedelta(days=6)
+        label = {2: "下下週", 1: "下週", 0: "這週", -1: "上週"}[weeks] + _WD_CHARS[wd]
+        # 「這週／下週」在星期日問有兩種算法，把用的是哪一週寫出來
+        return (f"{label}是 {_fmt_day(monday + timedelta(days=wd))} 📅"
+                f"（一週從星期一算：{monday.month}/{monday.day}～{sunday.month}/{sunday.day}）{today_note}")
+
+    m = _RE_MD_Q.search(text)
+    if m:
+        month, day = int(m.group(2)), int(m.group(3))
+        dates = _yearly_dates(m.group(1), today, lambda year: date(year, month, day))
+        return _yearly(f"{month}/{day}", dates, m.group(1)) if dates else None
+
+    m = _RE_MONTH_END_Q.search(text)
+    if m:
+        idx = today.year * 12 + today.month + (1 if m.group(1) else 0)  # 目標月份的下一個月（0-based）
+        d = date(idx // 12, idx % 12 + 1, 1) - timedelta(days=1)
+        return f"{'下個月底' if m.group(1) else '月底'}是 {_fmt_day(d)} 📅{today_note}"
+
+    m = _RE_HOLIDAY_Q.search(text)
+    if m:
+        name = _HOLIDAY_ALIASES.get(m.group(2), m.group(2))
+        dates = _yearly_dates(m.group(1), today, _holiday_lookup(name))
+        if dates:
+            return _yearly(name, dates, m.group(1))
+        return (f"今天是 {today_line(now)} 📅\n"
+                f"{name}每年日期不一樣，我手邊的節日表查不到，不敢亂猜，請看行事曆 🙏")
+    return None
+
+
 def pre_llm_guard(text: str, now=None):
     """進 LLM 之前的輕量攔截：只攔『問句型』的事實題，回固定答案或導向查詢指令。
     回 None 代表交給 LLM。攔截詞太寬會擋閒聊，所以都要求問句特徵。"""
@@ -1163,13 +1311,21 @@ def pre_llm_guard(text: str, now=None):
             fest = None
         base = f"今天是 {today_line(now)}"
         return f"{base}，節日：{fest} 🎉" if fest else f"{base}，我查節日表今天沒有特別的節日"
+    if _RE_LOTTERY_Q.search(text):  # 「今天樂透開幾號」是即時資訊，不是在問日期
+        return _LIVE_INFO_MSG
+    try:
+        other_day = _answer_other_date(text, now)
+    except Exception as exc:  # 算日期出錯不能讓整則回覆掛掉
+        logger.warning("pre_llm_guard date answer failed: %s", type(exc).__name__)
+        other_day = None
+    if other_day:
+        return other_day
     if _RE_DATE_Q.search(text) or _RE_DATE_BARE.fullmatch(_RE_BOT_CALL.sub("", text)):
         return f"今天是 {today_line(now)} 📅"
     if _RE_NEWS_Q.search(text) and re.search(r"有什麼|有啥|有沒有|什麼|怎麼了|發生|嗎|？|\?", text):
         return fetch_news()
     if _RE_LIVE_Q.search(text) and re.search(_Q_MARK, text):
-        return ("這種即時資訊（股價、比分、票房、匯率、上映日）我查不到，不敢亂講 🙏 "
-                "匯率和金價可以直接打「匯率」「金價」，其他請查官方來源")
+        return _LIVE_INFO_MSG
     return None
 
 

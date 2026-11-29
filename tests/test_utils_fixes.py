@@ -275,6 +275,117 @@ class GroqBudgetTests(unittest.TestCase):
         self.assertEqual(self.groq_calls, [10, 10])
 
 
+# ─── 3b. call_ai 整條鏈（Groq＋Gemini）不超過 LLM_DEADLINE ──
+
+class AiDeadlineTests(unittest.TestCase):
+    """假時鐘：每次 requests.post 依劇本推進時間；None＝卡到逾時。"""
+
+    def setUp(self):
+        self.env = mock.patch.dict(os.environ, {"GROQ_API_KEY": "gsk_FAKE", "GEMINI_API_KEY": FAKE_KEY})
+        self.env.start()
+        utils._alert_last.clear()
+        self.alert = mock.patch.object(utils, "send_telegram_alert").start()
+        self.now = [1000.0]
+        self.time = mock.patch.object(utils._time, "time", side_effect=lambda: self.now[0]).start()
+        self.sleep = mock.patch.object(utils._time, "sleep", side_effect=self._tick).start()
+        self.addCleanup(mock.patch.stopall)
+        self.calls = []  # (who, 開始秒數, timeout)
+
+    def _tick(self, s):
+        self.now[0] += s
+
+    def elapsed(self):
+        return round(self.now[0] - 1000.0, 3)
+
+    def _run(self, groq, gemini, fn=None):
+        """groq / gemini：[(耗時秒數, response)]；耗時 >= timeout 視為讀取逾時。"""
+        gi, mi = iter(groq), iter(gemini)
+
+        def post(url, **kw):
+            is_groq = "groq" in url
+            delay, resp = next(gi if is_groq else mi)
+            timeout = kw["timeout"]
+            self.calls.append(("groq" if is_groq else "gemini", self.elapsed(), timeout))
+            if delay >= timeout:
+                self._tick(timeout)
+                raise requests.ReadTimeout("t")
+            self._tick(delay)
+            return resp
+
+        with mock.patch.object(utils.requests, "post", side_effect=post):
+            logging.disable(logging.CRITICAL)
+            try:
+                return (fn or (lambda: utils.call_ai("P", system="S")))()
+            finally:
+                logging.disable(logging.NOTSET)
+
+    def gemini_calls(self):
+        return [c for c in self.calls if c[0] == "gemini"]
+
+    HANG = (999, None)
+
+    def test_groq_hang_and_gemini_hang_stays_within_deadline(self):
+        self.assertIsNone(self._run([self.HANG, self.HANG], [self.HANG, self.HANG]))
+        self.assertGreaterEqual(len(self.gemini_calls()), 1)  # fallback 仍有跑
+        self.assertLessEqual(self.elapsed(), utils.LLM_DEADLINE)
+        self.assertTrue(self.alert.called)  # 放棄重試也要告警
+
+    def test_slow_groq_5xx_then_gemini_hang_stays_within_deadline(self):
+        slow_500 = (9, FakeResp(500, text="e"))
+        self.assertIsNone(self._run([slow_500, slow_500], [self.HANG, self.HANG]))
+        self.assertGreaterEqual(len(self.gemini_calls()), 1)
+        self.assertLessEqual(self.elapsed(), utils.LLM_DEADLINE)
+
+    def test_no_groq_key_gemini_hang_stays_within_deadline(self):
+        utils._groq_key_warned = True
+        self.addCleanup(setattr, utils, "_groq_key_warned", False)
+        with mock.patch.dict(os.environ, {"GROQ_API_KEY": ""}):
+            self.assertIsNone(self._run([], [self.HANG, self.HANG]))
+        # 時間夠：Gemini 仍重試一次，但第二次的 timeout 只剩下剩餘時間
+        self.assertEqual(len(self.gemini_calls()), 2)
+        self.assertLessEqual(self.elapsed(), utils.LLM_DEADLINE)
+
+    def test_fast_groq_failure_gemini_slow_5xx_then_hang_stays_within_deadline(self):
+        self.assertIsNone(self._run([(0.2, FakeResp(429, text="rate"))],
+                                    [(11, FakeResp(503, text="e")), self.HANG]))
+        self.assertLessEqual(self.elapsed(), utils.LLM_DEADLINE)
+
+    def test_gemini_fallback_still_runs_when_groq_is_slow(self):
+        self.assertEqual(self._run([self.HANG, self.HANG], [(2, gemini_ok("G"))]), "G")
+        self.assertEqual(len(self.gemini_calls()), 1)
+        self.assertGreaterEqual(self.gemini_calls()[0][2], 6)
+        self.assertLessEqual(self.elapsed(), utils.LLM_DEADLINE)
+
+    def test_gemini_still_retried_once_when_time_allows(self):
+        out = self._run([(0.2, FakeResp(429, text="rate"))],
+                        [(1, FakeResp(500, text="e")), (1, gemini_ok("G"))])
+        self.assertEqual(out, "G")
+        self.assertEqual(len(self.gemini_calls()), 2)
+
+    def test_gemini_does_not_sleep_when_retry_is_skipped(self):
+        self._run([self.HANG, self.HANG], [self.HANG, self.HANG])
+        self.assertEqual(len(self.gemini_calls()), 1)
+        self.sleep.assert_not_called()
+
+    def test_direct_call_gemini_without_budget_unchanged(self):
+        self.assertIsNone(self._run([], [self.HANG, self.HANG], fn=lambda: utils.call_gemini("x")))
+        self.assertEqual([c[2] for c in self.calls], [12, 12])  # 兩次都用完整 timeout
+        self.sleep.assert_called_once_with(1)
+        self.assertEqual(self.elapsed(), 25)  # 12 + sleep 1 + 12，和以前一樣
+
+    def test_direct_call_gemini_custom_timeout_unchanged(self):
+        out = self._run([], [(1, FakeResp(500, text="e")), (1, gemini_ok("ok"))],
+                        fn=lambda: utils.call_gemini("x", timeout=5))
+        self.assertEqual(out, "ok")
+        self.assertEqual([c[2] for c in self.calls], [5, 5])
+
+    def test_call_gemini_budget_caps_each_attempt(self):
+        self.assertIsNone(self._run([], [(2, FakeResp(500, text="e")), self.HANG],
+                                    fn=lambda: utils.call_gemini("x", timeout=12, budget=9)))
+        self.assertEqual([c[2] for c in self.calls], [9, 6])  # 9 → 用掉 2 秒＋sleep 1 → 剩 6
+        self.assertLessEqual(self.elapsed(), 9)
+
+
 # ─── 4. reply 只對連線錯誤重試 ────────────────────────────
 
 class ReplyRetryTests(unittest.TestCase):

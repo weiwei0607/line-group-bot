@@ -303,6 +303,42 @@ class TestGoalMatching(SheetsCase):
         self.assertIn("連續 3 天", reply)
 
 
+# ── review/routing F5：目標裡的網址不能被「/」切開 ────────
+class TestGoalsWithUrl(SheetsCase):
+    TABS = {"目標": [["cycle_id", "member", "goals", "created_at"]]}
+
+    def test_parse_single_goal_with_url(self):
+        self.assertEqual(hg.parse_goals("看完 https://example.com/l"), ["看完 https://example.com/l"])
+
+    def test_parse_url_between_other_goals(self):
+        self.assertEqual(
+            hg.parse_goals("運動 / 看完 https://a.b/c / 讀書"),
+            ["運動", "看完 https://a.b/c", "讀書"],
+        )
+
+    def test_parse_url_followed_by_fullwidth_separator(self):
+        self.assertEqual(
+            hg.parse_goals("看完 http://a.b/c?x=1&y=2、讀書；運動"),
+            ["看完 http://a.b/c?x=1&y=2", "讀書", "運動"],
+        )
+
+    def test_parse_without_url_unchanged(self):
+        self.assertEqual(hg.parse_goals("1. 運動\n2、讀書/喝水；早睡;冥想、多的"),
+                         ["運動", "讀書", "喝水", "早睡", "冥想"])
+
+    def test_set_goals_reply_and_roundtrip(self):
+        reply = hg.handle_set_goals("毛毛", "設目標：運動 / 看完 https://a.b/c / 讀書")
+        self.assertIn("設定完成", reply)
+        self.assertIn("2. 看完 https://a.b/c", reply)
+        self.assertEqual(self.sheets.appends[-1][1][0][2], "運動 / 看完 https://a.b/c / 讀書")
+        # 讀回來也不能把網址切開
+        self.assertEqual(gt.get_goals(CYCLE)["毛毛"], ["運動", "看完 https://a.b/c", "讀書"])
+
+    def test_single_url_goal_roundtrip(self):
+        hg.handle_set_goals("毛毛", "設目標：看完 https://example.com/l")
+        self.assertEqual(gt.get_goals(CYCLE)["毛毛"], ["看完 https://example.com/l"])
+
+
 # ── security 6：使用者文字寫入 Sheets 前要 safe_cell ───────
 class TestSafeCell(SheetsCase):
     TABS = {

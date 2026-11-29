@@ -4,6 +4,8 @@
 import os
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -89,6 +91,15 @@ class TestKeywordsNotStolen(DispatchBase):
             self.assertIsNotNone(text, t)
             self.assertEqual(self.called(), [fn], t)
 
+    def test_who_pays_only_on_original_triggers(self):
+        # main 上要「誰請客／誰買單／今天誰請／今天誰買」才觸發；閒聊問「誰買？」不能跳出來抽人
+        for t in ("誰買？", "誰買啊", "誰請？", "誰買", "誰請", "那誰買", "今天誰買的"):
+            self.assertEqual(dispatch.try_dispatch(t), (None, None), t)
+            self.assertEqual(self.called(), [], t)
+        for t in ("誰請客", "誰買單", "今天誰請", "今天誰買", "今天誰請客", "今天誰買單", "誰請客？", "誰買單啦"):
+            self.mocks["handle_who_pays"].reset_mock()
+            self.assertEqual(dispatch.try_dispatch(t), ("handle_who_pays", None), t)
+
     def test_lai_yi_ti_still_goes_to_quiz(self):
         self.assertEqual(dispatch.try_dispatch("來一題"), (None, None))
 
@@ -126,19 +137,28 @@ class TestHoroscopeRouting(DispatchBase):
             self.assertFalse(self.mocks["fetch_horoscope"].called, t)
 
 
-class TestFetchHoroscope(unittest.TestCase):
+class HoroscopeBase(unittest.TestCase):
+    """星座 API 全部 mock；每日快取換成 dict，可以看 key。"""
+
     def setUp(self):
         for name in ("_fetch_horoscope_advanced", "_fetch_horoscope_basic", "_fetch_horoscope_rashifal",
                      "_fetch_horoscope_aztro", "_fetch_horoscope_v2"):
             mock.patch.object(horoscope, name, return_value=None).start()
-        self.gemini = mock.patch.object(horoscope, "call_gemini", side_effect=lambda p: "G:" + p).start()
-        mock.patch.object(horoscope, "_daily_cached", return_value=None).start()
-        self.cache_set = mock.patch.object(horoscope, "_daily_cache_set").start()
+        self.gemini = mock.patch.object(
+            horoscope, "call_gemini", side_effect=lambda p, **k: "G:" + p).start()
+        self.cache = {}
+        mock.patch.object(horoscope, "_daily_cached", side_effect=lambda k: self.cache.get(k)).start()
+        self.cache_set = mock.patch.object(
+            horoscope, "_daily_cache_set", side_effect=lambda k, v: self.cache.__setitem__(k, v)).start()
+        # 預設：沒設定試算表（＝沒有人綁定，只有 config 的預設成員）
+        mock.patch.object(horoscope, "GOAL_SHEET_ID", "").start()
+        self.bound = mock.patch.object(horoscope, "get_all_zodiacs", return_value=[]).start()
         self.addCleanup(mock.patch.stopall)
 
+
+class TestFetchHoroscope(HoroscopeBase):
     def test_no_one_bound_uses_default_members(self):
-        with mock.patch.object(horoscope, "get_all_zodiacs", return_value=[]):
-            out = horoscope.fetch_horoscope("今日運勢")
+        out = horoscope.fetch_horoscope("今日運勢")
         for nick in ("太后", "毛毛", "二毛"):
             self.assertIn(f"【{nick}】", out)
         self.assertNotIn("不認識", out)
@@ -147,19 +167,16 @@ class TestFetchHoroscope(unittest.TestCase):
         self.cache_set.assert_called_once()
 
     def test_bound_signs_are_used(self):
-        with mock.patch.object(horoscope, "get_all_zodiacs",
-                               return_value=[("U1", "阿明", "天蠍"), ("U2", "小美", "魔羯座")]):
-            out = horoscope.fetch_horoscope("今日運勢")
+        self.bound.return_value = [("U1", "阿明", "天蠍"), ("U2", "小美", "魔羯座")]
+        out = horoscope.fetch_horoscope("今日運勢")
         self.assertIn("【阿明】", out)
         self.assertIn("天蠍座", out)
         self.assertIn("【小美】", out)
         self.assertNotIn("不認識", out)
-        self.assertNotIn("太后", out)
 
     def test_failed_lookup_not_cached_for_the_day(self):
-        self.gemini.side_effect = lambda p: None
-        with mock.patch.object(horoscope, "get_all_zodiacs", return_value=[]):
-            out = horoscope.fetch_horoscope("今日運勢")
+        self.gemini.side_effect = lambda p, **k: None
+        out = horoscope.fetch_horoscope("今日運勢")
         self.assertIn("查詢失敗", out)
         self.cache_set.assert_not_called()
 
@@ -171,6 +188,166 @@ class TestFetchHoroscope(unittest.TestCase):
         self.assertNotIn("不認識", horoscope.fetch_horoscope_for_sign("雙子座"))
         self.assertNotIn("不認識", horoscope.fetch_horoscope_for_sign("魔羯"))
         self.assertIn("不認識", horoscope.fetch_horoscope_for_sign("學生"))
+
+
+# ── 3b. 今日運勢的快取要跟著「成員→星座」走 ──────────────
+class TestHoroscopeCache(HoroscopeBase):
+    def _line(self, out, nick):
+        return next(part for part in out.split("\n\n") if part.strip().startswith(f"【{nick}】"))
+
+    def test_unbound_members_filled_from_defaults(self):
+        # 試算表只有一個人綁定：其他人的預設星座不能不見
+        mock.patch.object(horoscope, "GOAL_SHEET_ID", "sheet").start()
+        self.bound.return_value = [("U2", "毛毛", "天蠍")]
+        out = horoscope.fetch_horoscope("今日運勢")
+        self.assertIn("雙子座", self._line(out, "太后"))
+        self.assertIn("天蠍座", self._line(out, "毛毛"))
+        self.assertNotIn("金牛", self._line(out, "毛毛"))
+        self.assertIn("魔羯座", self._line(out, "二毛"))
+
+    def test_bound_member_outside_defaults_is_appended(self):
+        mock.patch.object(horoscope, "GOAL_SHEET_ID", "sheet").start()
+        self.bound.return_value = [("U9", "阿明", "獅子")]
+        out = horoscope.fetch_horoscope("今日運勢")
+        for nick in ("太后", "毛毛", "二毛", "阿明"):
+            self.assertIn(f"【{nick}】", out)
+        self.assertIn("獅子座", self._line(out, "阿明"))
+
+    def test_new_binding_same_day_is_not_hidden_by_cache(self):
+        mock.patch.object(horoscope, "GOAL_SHEET_ID", "sheet").start()
+        mock.patch.object(horoscope, "_get_nickname_rows", return_value=("tok", [["id", "暱稱", "星座"]])).start()
+        first = horoscope.fetch_horoscope("今日運勢")
+        self.assertIn("金牛座", self._line(first, "毛毛"))
+        self.assertEqual(self.cache_set.call_count, 1)
+        # 同一天毛毛輸入「我是天蠍」
+        self.bound.return_value = [("U2", "毛毛", "天蠍")]
+        second = horoscope.fetch_horoscope("今日運勢")
+        self.assertIn("天蠍座", self._line(second, "毛毛"))
+        self.assertEqual(self.cache_set.call_count, 2)
+        # 對照沒變時才吃快取
+        calls = self.gemini.call_count
+        third = horoscope.fetch_horoscope("今日運勢")
+        self.assertEqual(third, second)
+        self.assertEqual(self.gemini.call_count, calls)
+        self.assertEqual(self.cache_set.call_count, 2)
+
+    def test_failed_sheet_read_result_is_not_cached(self):
+        # get_all_zodiacs 讀表失敗也回 []；這時用寫死的預設回覆，但不能存成今天的快取
+        mock.patch.object(horoscope, "GOAL_SHEET_ID", "sheet").start()
+        mock.patch.object(horoscope, "_get_nickname_rows", side_effect=RuntimeError("sheets down")).start()
+        out = horoscope.fetch_horoscope("今日運勢")
+        for nick in ("太后", "毛毛", "二毛"):
+            self.assertIn(f"【{nick}】", out)
+        self.assertNotIn("查詢失敗", out)
+        self.cache_set.assert_not_called()
+
+    def test_successful_empty_sheet_is_cached(self):
+        mock.patch.object(horoscope, "GOAL_SHEET_ID", "sheet").start()
+        mock.patch.object(horoscope, "_get_nickname_rows", return_value=("tok", [["id", "暱稱", "星座"]])).start()
+        horoscope.fetch_horoscope("今日運勢")
+        self.cache_set.assert_called_once()
+
+    def test_hanging_sheet_read_is_bounded_and_not_cached(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        mock.patch.object(horoscope, "GOAL_SHEET_ID", "sheet").start()
+        mock.patch.object(horoscope, "_HORO_SHEET_TIMEOUT", 0.2).start()
+        self.bound.side_effect = lambda: release.wait(10) and []
+        t0 = time.monotonic()
+        out = horoscope.fetch_horoscope("今日運勢")
+        self.assertLess(time.monotonic() - t0, 2.0)
+        self.assertIn("【太后】", out)
+        self.cache_set.assert_not_called()
+
+
+# ── 3c. 整則運勢回覆有總時限 ───────────────────────────
+class TestHoroscopeDeadline(unittest.TestCase):
+    """時限等比例縮小（總時限 20 秒 → 1 秒）。HTTP mock 會睡滿它拿到的 timeout 才丟 Timeout，
+    跟上游整個卡住時一樣；Gemini mock 會睡滿它拿到的 budget。"""
+
+    DEADLINE = 1.0
+    SLACK = 0.5  # 執行緒排程的寬限
+
+    def setUp(self):
+        import requests
+        for name, value in (("_HORO_DEADLINE", self.DEADLINE), ("_HORO_SRC_TIMEOUT", 0.15),
+                            ("_HORO_API_BUDGET", 0.45), ("_HORO_SHEET_TIMEOUT", 0.25),
+                            ("_HORO_MIN_STEP", 0.05), ("RAPIDAPI_KEYS", ["k1", "k2"]),
+                            ("GOAL_SHEET_ID", "")):
+            mock.patch.object(horoscope, name, value).start()
+        self.http_timeouts, self.gemini_budgets = [], []
+        self.release = threading.Event()
+
+        def slow_http(url, *a, timeout=None, **k):
+            self.http_timeouts.append(timeout)
+            time.sleep(timeout)
+            raise requests.Timeout("simulated")
+
+        def slow_gemini(prompt, timeout=12, budget=None):
+            self.gemini_budgets.append(budget)
+            time.sleep(budget if budget is not None else timeout)
+            return None
+
+        self.slow_http = slow_http
+        mock.patch.object(horoscope.requests, "get", side_effect=lambda *a, **k: self.slow_http(*a, **k)).start()
+        mock.patch.object(horoscope.requests, "post", side_effect=lambda *a, **k: self.slow_http(*a, **k)).start()
+        mock.patch.object(horoscope, "call_gemini", side_effect=slow_gemini).start()
+        mock.patch.object(horoscope, "_smart_translate", side_effect=lambda t, *a: t).start()
+        mock.patch.object(horoscope, "_daily_cached", return_value=None).start()
+        self.cache_set = mock.patch.object(horoscope, "_daily_cache_set").start()
+        self.bound = mock.patch.object(horoscope, "get_all_zodiacs", return_value=[]).start()
+        self.addCleanup(mock.patch.stopall)
+        self.addCleanup(self.release.set)
+
+    def _timed(self, text):
+        t0 = time.monotonic()
+        out = horoscope.fetch_horoscope(text)
+        return out, time.monotonic() - t0
+
+    def test_real_limits_fit_in_reply_token_lifetime(self):
+        mock.patch.stopall()
+        self.assertLessEqual(horoscope._HORO_DEADLINE, 20)
+        self.assertLessEqual(horoscope._HORO_SRC_TIMEOUT, 5)
+        self.assertLess(horoscope._HORO_API_BUDGET, horoscope._HORO_DEADLINE)
+
+    def test_all_members_bounded_regardless_of_member_count(self):
+        signs = ["天蠍", "魔羯", "獅子", "雙魚", "牡羊"]
+        for n in (0, 3, 5):
+            self.bound.return_value = [(f"U{i}", f"成員{i}", s) for i, s in enumerate(signs[:n])]
+            out, elapsed = self._timed("今日運勢")
+            self.assertLess(elapsed, self.DEADLINE + self.SLACK, f"{n} 人花了 {elapsed:.2f}s")
+            self.assertEqual(out.count("【"), 3 + n)
+        self.assertTrue(self.http_timeouts)
+        self.assertLessEqual(max(self.http_timeouts), 0.15 + 1e-6)   # 單一來源 timeout 很短
+        self.assertLessEqual(max(self.gemini_budgets), self.DEADLINE)  # Gemini 只拿剩下的時間
+        self.cache_set.assert_not_called()
+
+    def test_single_sign_bounded(self):
+        out, elapsed = self._timed("今日天蠍")
+        self.assertLess(elapsed, self.DEADLINE + self.SLACK)
+        # 剛好在時限前放棄 → 「占星師在睡覺」；時限到還沒回來 → 「查不到」。兩種都是有內容的回覆
+        self.assertTrue("查不到" in out or "占星師" in out, out)
+
+    def test_bounded_even_if_source_ignores_its_timeout(self):
+        # 來源完全不理 timeout（卡 10 秒）：總時限到就回，沒回來的人給一行「查不到」
+        self.slow_http = lambda *a, **k: self.release.wait(10)
+        out, elapsed = self._timed("今日運勢")
+        self.assertLess(elapsed, self.DEADLINE + self.SLACK)
+        self.assertGreaterEqual(elapsed, self.DEADLINE - 0.1)
+        for nick in ("太后", "毛毛", "二毛"):
+            self.assertIn(f"【{nick}】", out)
+        self.assertEqual(out.count("查不到"), 3)
+        self.cache_set.assert_not_called()
+        out, elapsed = self._timed("今日天蠍")
+        self.assertLess(elapsed, self.DEADLINE + self.SLACK)
+        self.assertIn("查不到", out)
+
+    def test_fast_sources_do_not_wait_for_deadline(self):
+        self.slow_http = lambda *a, **k: mock.Mock(status_code=200, json=lambda: {"prediction": "Good day."})
+        out, elapsed = self._timed("今日運勢")
+        self.assertLess(elapsed, self.DEADLINE * 0.8)
+        self.assertEqual(out.count("Good day."), 3)
+        self.cache_set.assert_called_once()
 
 
 # ── 4. 包裝函式 ────────────────────────────────────────

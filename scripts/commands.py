@@ -30,7 +30,7 @@ from weather import (
     handle_countdown, handle_translate, translate_text, get_exchange_rate,
     _remember, _async_push,
 )
-from dispatch import try_dispatch
+from dispatch import try_dispatch, _DATE as _DISPATCH_DATE
 from handlers.goals import (
     handle_set_goals, handle_checkin, handle_view_goals,
     handle_cycle_progress, handle_today_checkins, handle_last_cycle,
@@ -274,8 +274,48 @@ _PREFIX_CMD_RE = re.compile(
     r'|摘要|翻\s|改寫\s|找影片\s|投票\s)'
 )
 
-# 沒有分隔符號、看起來是在問「設目標了嗎」而不是在設目標
-_GOAL_CHAT_RE = re.compile(r'^設目標(?![：:\s])(?:[了沒嗎過的吧呢啊喔哦]|.*[嗎?？]\s*$)', re.DOTALL)
+# 沒有分隔符號，而且「設目標」後面只有語助詞／標點、是在問怎麼用、或在抱怨：
+# 是在聊設目標這件事，不是在設目標（「設目標了嗎」會把目標覆蓋成「了嗎」）。
+# 其餘照舊當目標（「設目標過年前瘦三公斤」「設目標每天運動30分鐘可以嗎」）。
+_GOAL_CHAT_RE = re.compile(
+    r'^設目標(?![：:\s])(?:'
+    r'[了沒嗎過吧呢啊喔哦耶啦嘛呀有好完\s?？!！。.~～，,]+'
+    r'|(?:要|該|應該|到底|是)?(?:怎麼|怎樣|如何).*'
+    r'|的(?:格式|指令|方法|方式|用法).*'
+    r'|(?:好|很|超|真|太|有點)?(?:難|煩|麻煩|累)[了喔啊耶啦呀哦吧\s!！。~～]*'
+    r')$', re.DOTALL)
+_GOAL_USAGE = "格式：設目標：目標1 / 目標2 / 目標3"
+
+# 「叫我＋常見動作／時間」是在講話，不是改暱稱（暱稱是目標／打卡的 key，改錯會對不上）
+_NICK_DENY_RE = re.compile(
+    r'^(?:起床|起來|一下|一聲|吃飯|吃藥|回家|回來|回去|幫忙|過去|過來|出來|進來|下來|上來|下樓|上樓|出門'
+    r'|去|的|們|幹嘛|幹麻|做什麼|怎麼|什麼|等|別|不要|不用'
+    r'|明天|今天|後天|早上|中午|下午|晚上|晚點|待會'
+    r'|來(?:的|了|幫|吃|看|接|拿|一下))'
+    r'|(?:嗎|吧|呢)[?？!！]*$'
+)
+_NICK_USAGE = "改暱稱請輸入「叫我 暱稱」，暱稱中間不要有空格\n例：叫我 小明"
+
+
+def _parse_nickname(text: str):
+    """「叫我 xxx」→ ("set", 暱稱)／("usage", None)；不是在改暱稱回 None（繼續往下比對）。
+    有沒有空格都收，但只收一個短名字：沒空格的中文最多 4 個字，
+    再長多半是句子（「叫我老公下班來接我」）。"""
+    m = re.match(r'^叫我(\s*)(\S.*)$', text, re.DOTALL)
+    if not m:
+        return None
+    spaced, name = bool(m.group(1)), m.group(2).strip()
+    if _NICK_DENY_RE.search(name):
+        return None
+    if re.search(r'\s', name):
+        return ("usage", None)
+    if len(name) <= (12 if spaced or name.isascii() else 4):
+        return ("set", name)
+    return None
+
+
+# 倒數分支用的日期樣式：跟 dispatch.py 的倒數指令同一個
+_COUNTDOWN_DATE_RE = re.compile(_DISPATCH_DATE)
 
 # 「[日期]…嗎」要再帶到跟天氣有關的字才算問天氣（「明天有空嗎」不是）
 _WEATHER_HINT_RE = re.compile(r'冷|熱|涼|暖|雨|晴|陰|風|雪|傘|外套|穿|曬|太陽|濕|悶')
@@ -373,7 +413,9 @@ def handle_message(event):
         return
 
     # ── 整句完全相符的指令（查目標／進度／待辦／配額…）：比關鍵字表、比「打卡」前綴都優先 ──
-    exact_reply = run_text_commands(text)
+    #    例外：正在等翻譯內容（剛打過「翻 日文」）時，「進度」「目標」是要翻的字，留給最後的待翻譯分支。
+    translate_pending = text in _TEXT_DISPATCH and bool(user_id) and translate_get(user_id) is not None
+    exact_reply = None if translate_pending else run_text_commands(text)
     if exact_reply is not None:
         reply(reply_token, exact_reply)
         return
@@ -576,11 +618,13 @@ def handle_message(event):
             reply_text = "這週還沒有聊天記錄"
 
     # ── 暱稱登記 ──
-    # 要空格、單一詞：「叫我起床」「叫我一下」不是在改暱稱（暱稱是目標／打卡的 key，改錯會對不上）
-    elif nick_match := re.match(r'^叫我\s+(\S{1,12})$', text):
-        nickname = nick_match.group(1).strip()
-        ok = set_nickname(user_id, nickname)
-        reply_text = f"好的！之後叫你「{nickname}」了 👋" if ok else "登記失敗，等一下再試 😢"
+    elif nick_cmd := _parse_nickname(text):
+        if nick_cmd[0] == "usage":
+            reply_text = _NICK_USAGE
+        else:
+            nickname = nick_cmd[1]
+            ok = set_nickname(user_id, nickname)
+            reply_text = f"好的！之後叫你「{nickname}」了 👋" if ok else "登記失敗，等一下再試 😢"
 
     # ── 星座綁定 ──
     # 「我是學生」不是在綁星座：要嘛是認得的星座，要嘛以「座」結尾才進來
@@ -598,8 +642,11 @@ def handle_message(event):
     # ── 十日目標：設目標 ──
     # 原本硬性要求冒號，打「設目標 讀英文」bot 會完全不回應，看起來像壞掉。
     # 現在冒號、空格、或直接接內容都吃，格式不對也會回提示而不是沉默。
-    elif re.match(r'^設目標', text) and not _GOAL_CHAT_RE.match(text):
-        reply_text = handle_set_goals(member_label, text)
+    elif re.match(r'^設目標', text):
+        if _GOAL_CHAT_RE.match(text):
+            reply_text = _GOAL_USAGE
+        else:
+            reply_text = handle_set_goals(member_label, text)
 
     # ── 十日目標：我的打卡（「打卡記錄」要排在「打卡」前綴之前，否則會被記成一筆打卡）──
     elif text in ("我的打卡", "打卡記錄", "我打了幾天"):
@@ -623,7 +670,7 @@ def handle_message(event):
             reply_text = "\n".join(lines)
 
     # ── 十日目標：打卡 ──
-    elif text.startswith("打卡"):
+    elif text.startswith("打卡") and text != "打卡進度":  # 「打卡進度」只會在等翻譯內容時走到這裡
         try:
             cycle_id, _, _ = get_cycle_info()
             goals_dict = get_goals(cycle_id)
@@ -704,7 +751,10 @@ def handle_message(event):
     elif (vote_result := handle_vote(text, group_id, member_label)) is not None:
         reply_text = vote_result
 
-    elif (m := re.search(r'倒數|還有幾天|距離', text)) and not (addressed_chat and m.start() > 0):
+    # 「倒數」開頭，或「距離／還有幾天」加上日期才算倒數；
+    # 「距離上次回家已經三個月了」「年假還有幾天」是聊天。
+    elif text.startswith("倒數") or (
+            re.search(r'還有幾天|距離', text) and _COUNTDOWN_DATE_RE.search(text)):
         reply_text = handle_countdown(text)
 
     # ── 實用功能 ──

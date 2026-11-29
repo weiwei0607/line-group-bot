@@ -18,21 +18,21 @@ from config import MEMBERS
 
 
 def main():
-    # Sheets 讀不到時 get_goals 會回空 dict，看起來就像「大家都沒設目標」，所以先確認讀得到
-    try:
-        goal_tracker.sheets_preflight()
-    except goal_tracker.SheetsUnavailable as exc:
-        print(f"Sheets unavailable, nothing sent: {exc}")
-        sys.exit(1)
-
     cycle_id, day, _ = get_cycle_info()
     total_days = get_cycle_total(cycle_id)
     # 完成率的分母用「已經過的天數」；用整個週期天數的話，週期剛開始時全勤也只有 20%
     elapsed = max(1, min(day, total_days))
 
-    goals = get_goals(cycle_id)
-    stats = get_checkin_stats(cycle_id)
-    log = get_checkin_log(cycle_id)
+    # 讀取失敗時非 strict 的讀取會回空 dict，看起來就像「大家都沒設目標／沒打卡」。
+    # preflight 只證明讀得到一次，所以之後每一次讀取也都用 strict，任何一次失敗就整則不發
+    try:
+        goal_tracker.sheets_preflight()
+        goals = get_goals(cycle_id, strict=True)
+        stats = get_checkin_stats(cycle_id, strict=True)
+        log = get_checkin_log(cycle_id, strict=True)
+    except goal_tracker.SheetsUnavailable as exc:
+        print(f"Sheets unavailable, nothing sent: {exc}")
+        sys.exit(1)
     completed = get_completed_goals(cycle_id)
 
     # 統計每個人

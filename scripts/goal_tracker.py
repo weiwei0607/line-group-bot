@@ -343,6 +343,24 @@ def get_all_nicknames() -> list[tuple[str, str]]:
 
 # ─── Goals ────────────────────────────────────────────────
 
+# 網址到空白或全形分隔符（、；）為止
+_GOAL_URL_RE = re.compile(r'https?://[^\s、；]+')
+
+
+def _split_goals(text: str, sep_pattern: str) -> list:
+    """用 sep_pattern 把目標字串切開，但網址裡的「/」不算分隔符。
+    先把網址換成佔位符，切完再放回去。"""
+    urls = []
+
+    def _hide(m):
+        urls.append(m.group(0))
+        return f"\x00{len(urls) - 1}\x00"
+
+    hidden = _GOAL_URL_RE.sub(_hide, text)
+    parts = re.split(sep_pattern, hidden)
+    return [re.sub(r'\x00(\d+)\x00', lambda m: urls[int(m.group(1))], p) for p in parts]
+
+
 def set_goals(member, goals: list, cycle_id: str | None = None) -> bool:
     if not GOAL_SHEET_ID:
         return False
@@ -399,7 +417,7 @@ def get_goals(cycle_id=None, strict: bool = False) -> dict:
         result = {}
         for row in rows[1:]:
             if len(row) >= 3 and row[0] == cycle_id:
-                goals = [g.strip() for g in row[2].split("/") if g.strip()]
+                goals = [g.strip() for g in _split_goals(row[2], "/") if g.strip()]
                 result[row[1]] = goals
         _goals_cache[cycle_id] = (time.time(), result)
         _trim_cache(_goals_cache, _GOALS_MAX)
