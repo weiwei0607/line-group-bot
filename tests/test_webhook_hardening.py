@@ -186,18 +186,18 @@ class DedupAtomicTests(_Base):
             store[key] = value
 
         results = []
-        start = threading.Barrier(8)
+        start = threading.Barrier(8, timeout=10)
 
         def worker():
             start.wait()
             results.append(line_webhook._claim_event("webhook_event:race"))
 
         with mock.patch.object(state, "kv_get", slow_get), mock.patch.object(state, "kv_set", fake_set):
-            ts = [threading.Thread(target=worker) for _ in range(8)]
+            ts = [threading.Thread(target=worker, daemon=True) for _ in range(8)]
             for t in ts:
                 t.start()
             for t in ts:
-                t.join()
+                t.join(10)
         self.assertEqual(sorted(results), [False] * 7 + [True])
 
 

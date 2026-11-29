@@ -14,7 +14,8 @@ import os
 import shutil
 import tempfile
 
-_CREDENTIAL_PREFIXES = ("TELEGRAM_", "LINE_", "GOOGLE_")
+# MEMORY_ 不是憑證，但開發機若設了非預設值，記憶相關測試的門檻會跟著變
+_CREDENTIAL_PREFIXES = ("TELEGRAM_", "LINE_", "GOOGLE_", "MEMORY_")
 
 for _key in [k for k in os.environ if k.startswith(_CREDENTIAL_PREFIXES)]:
     del os.environ[_key]

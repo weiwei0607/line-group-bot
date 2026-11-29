@@ -41,7 +41,7 @@ class _TwoHoursAgo(_real_datetime):
 
 
 class _TmpDbMixin:
-    """每個測試用自己的 DB 檔，不受其他測試檔或其他 agent 影響。"""
+    """每個測試用自己的 DB 檔，不受其他測試檔影響。"""
 
     module = None
 

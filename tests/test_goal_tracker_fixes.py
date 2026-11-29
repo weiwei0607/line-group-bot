@@ -1,4 +1,4 @@
-"""goals 區域稽核修復的測試（audit/goals.md 2、3、4；cron.md 1 的根因；security.md 6）。
+"""目標追蹤的測試：讀取失敗不當成沒資料、設目標與查目標一致、單項進度算法、寫入試算表前的文字處理。
 全部 mock，不打 Google / LINE / Gemini。
 執行：python -m pytest -q tests/test_goal_tracker_fixes.py
 """
