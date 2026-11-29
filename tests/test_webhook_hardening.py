@@ -159,6 +159,21 @@ class DedupTests(_Base):
         self.post(_body(_event("早安")))
         self.assertEqual(self.seen, ["早安", "早安"])
 
+    def test_dedup_ttl_is_hours_not_seconds(self):
+        with mock.patch.object(state, "kv_get", return_value=None), \
+                mock.patch.object(state, "kv_set") as kv_set:
+            self.post(_body(_event("x")))
+        self.assertEqual(kv_set.call_count, 1)
+        self.assertGreaterEqual(kv_set.call_args.kwargs["ttl_seconds"], 3600)
+        self.assertLessEqual(kv_set.call_args.kwargs["ttl_seconds"], 24 * 3600)
+
+    def test_empty_events_verify_request_returns_200(self):
+        self.assertEqual(self.post(_body()).status_code, 200)
+        self.assertEqual(self.seen, [])
+        self.alert.assert_not_called()
+
+
+class DedupAtomicTests(_Base):
     def test_claim_is_atomic_across_threads(self):
         store = {}
 
@@ -184,19 +199,6 @@ class DedupTests(_Base):
             for t in ts:
                 t.join()
         self.assertEqual(sorted(results), [False] * 7 + [True])
-
-    def test_dedup_ttl_is_hours_not_seconds(self):
-        with mock.patch.object(state, "kv_get", return_value=None), \
-                mock.patch.object(state, "kv_set") as kv_set:
-            self.post(_body(_event("x")))
-        self.assertEqual(kv_set.call_count, 1)
-        self.assertGreaterEqual(kv_set.call_args.kwargs["ttl_seconds"], 3600)
-        self.assertLessEqual(kv_set.call_args.kwargs["ttl_seconds"], 24 * 3600)
-
-    def test_empty_events_verify_request_returns_200(self):
-        self.assertEqual(self.post(_body()).status_code, 200)
-        self.assertEqual(self.seen, [])
-        self.alert.assert_not_called()
 
 
 class PerEventDispatchTests(_Base):

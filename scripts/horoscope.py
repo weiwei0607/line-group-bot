@@ -2,6 +2,7 @@
 import base64
 import os
 import random
+import threading
 import requests
 import logging
 from datetime import datetime
@@ -23,7 +24,7 @@ _ZODIAC_EN = {
     "牡羊": "aries", "金牛": "taurus", "雙子": "gemini",
     "巨蟹": "cancer", "獅子": "leo", "處女": "virgo",
     "天秤": "libra", "天蠍": "scorpio", "射手": "sagittarius",
-    "摩羯": "capricorn", "水瓶": "aquarius", "雙魚": "pisces",
+    "魔羯": "capricorn", "摩羯": "capricorn", "水瓶": "aquarius", "雙魚": "pisces",
 }
 
 
@@ -198,7 +199,8 @@ def fetch_random_movie() -> str:
 _ZODIAC = {
     "牡羊": "aries", "白羊": "aries", "金牛": "taurus", "雙子": "gemini",
     "巨蟹": "cancer", "獅子": "leo", "處女": "virgo", "天秤": "libra",
-    "天蠍": "scorpio", "射手": "sagittarius", "摩羯": "capricorn",
+    "天蠍": "scorpio", "射手": "sagittarius",
+    "魔羯": "capricorn", "摩羯": "capricorn",  # 兩種寫法都收；反查（_ZODIAC_ZH）取後者
     "水瓶": "aquarius", "雙魚": "pisces",
 }
 _ZODIAC_ZH = {v: k for k, v in _ZODIAC.items()}
@@ -301,6 +303,7 @@ def _fetch_horoscope_v2(sign_en: str) -> dict | None:
 
 def fetch_horoscope_for_sign(sign_zh: str) -> str:
     """Generate horoscope for a single zodiac sign."""
+    sign_zh = sign_zh.strip().removesuffix("座")  # Sheet／預設值可能帶「座」，表的 key 不帶
     sign_en = _ZODIAC.get(sign_zh)
     if not sign_en:
         return f"不認識「{sign_zh}」座"
@@ -345,7 +348,7 @@ def fetch_horoscope(text) -> str:
         if cached:
             return cached
         # 優先用 sheet，沒有就用 hardcoded 預設
-        members = get_all_zodiacs() or [(None, nick, zodiac + "座") for nick, zodiac in _MEMBER_ZODIACS.items()]
+        members = get_all_zodiacs() or [(None, nick, zodiac) for nick, zodiac in _MEMBER_ZODIACS.items()]
         if members:
             today = datetime.now(TW_TZ).strftime("%-m/%-d")
             results = [None] * len(members)
@@ -362,7 +365,9 @@ def fetch_horoscope(text) -> str:
             for i, (_, nick, _) in enumerate(members):
                 lines.append(f"【{nick}】{results[i] or '查詢失敗'}")
             output = "\n\n".join(lines)
-            _daily_cache_set(cache_key, output)
+            # 有人沒查到就不快取，不然整天都會回同一份「查詢失敗」
+            if all(r and "查詢失敗" not in r for r in results):
+                _daily_cache_set(cache_key, output)
             return output
         signs = " / ".join(_ZODIAC.keys())
         return (f"🔮 還沒有人綁定星座！\n"

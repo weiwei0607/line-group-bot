@@ -22,7 +22,7 @@ def main():
     try:
         goal_tracker.sheets_preflight()
     except goal_tracker.SheetsUnavailable as exc:
-        print(f"Sheets unavailable ({type(exc).__name__}), nothing sent.")
+        print(f"Sheets unavailable, nothing sent: {exc}")
         sys.exit(1)
 
     cycle_id, day, _ = get_cycle_info()

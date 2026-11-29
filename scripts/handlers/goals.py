@@ -23,6 +23,9 @@ from goal_tracker import (
     get_next_cycle_start,
     get_today_checkins,
     get_memories,
+    SheetsUnavailable,
+    _checkin_matches_goal,
+    _goal_checked_days,
 )
 from utils import call_gemini
 from config import MEMBERS
@@ -54,9 +57,19 @@ def handle_suggest_goals(member, text):
     return (result or "建議：\n💧 每天喝 2000ml 水\n🚶 每天走 6000 步\n📚 每天讀 20 分鐘書") + suffix
 
 
+# 讀不到試算表時的回覆：不能講成「還沒有人設目標／打卡」
+_SHEETS_DOWN_MSG = (
+    "⚠️ 現在讀不到試算表，不是沒有資料。\n"
+    "等一下再試一次；還是不行就跟管理員說。"
+)
+
+
 def handle_last_cycle():
     last_id = get_last_cycle_id()
-    return build_summary_text(last_id)
+    try:
+        return build_summary_text(last_id)
+    except SheetsUnavailable:
+        return _SHEETS_DOWN_MSG
 
 
 def parse_goals(text_after_prefix):
@@ -144,15 +157,27 @@ def handle_checkin(member, text, user_goals=None):
             raw_rows = _sheets_get(tok, "目標!A:C")
             raw_owners = [r[1] for r in raw_rows[1:] if len(r) >= 3 and r[0] == cid]
             sheet_ok = f"{len(raw_owners)} 人"
-        except Exception as e:
-            raw_owners = []
-            sheet_ok = f"讀取失敗：{type(e).__name__}: {str(e)[:80]}"
-        return (
-            f"你還沒設目標喔！先輸入「設目標：目標1 / 目標2」才能打卡 💪\n"
-            f"\n🔍 診斷：我把你認成「{member}」\n"
-            f"📋 Sheets 目標（週期 {cid}）：{', '.join(raw_owners) if raw_owners else sheet_ok}\n"
-            f"\n如果名字對不上，請檢查「暱稱」或重新設目標 😊"
-        )
+        except Exception:
+            # 讀不到目標是讀取失敗，不是沒設目標
+            return (
+                "⚠️ 打卡沒成功：現在讀不到試算表，不是你沒設目標。\n"
+                "等一下再打一次；還是不行就跟管理員說。"
+            )
+        if member in raw_owners:
+            # 試算表裡其實有目標（前一次讀取剛好失敗，或這個行程的快取還是舊的）：
+            # 丟掉快取重讀，照常打卡，不要回「你還沒設目標」
+            from goal_tracker import _goals_cache
+            _goals_cache.pop(cid, None)
+            user_goals = get_goals(cid).get(member)
+            if not user_goals:
+                return "⚠️ 剛剛讀目標時試算表沒回應，這次打卡沒記到。請再打一次卡 🙏"
+        else:
+            return (
+                f"你還沒設目標喔！先輸入「設目標：目標1 / 目標2」才能打卡 💪\n"
+                f"\n🔍 診斷：我把你認成「{member}」\n"
+                f"📋 Sheets 目標（週期 {cid}）：{', '.join(raw_owners) if raw_owners else sheet_ok}\n"
+                f"\n如果名字對不上，請檢查「暱稱」或重新設目標 😊"
+            )
 
     content = re.sub(r'^打卡\s*', '', text).strip() or "打卡"
     day, total = add_checkin(member, content)
@@ -170,14 +195,13 @@ def handle_checkin(member, text, user_goals=None):
 
     matched_goal = None
     for g in user_goals:
-        kw = _goal_keyword(g).lower()
-        if kw in content.lower() or content.lower() in g.lower():
+        if _checkin_matches_goal(content, g):
             matched_goal = g
             break
 
     if matched_goal:
-        goal_kw = _goal_keyword(matched_goal).lower()
-        checked_days = {d for d, contents in member_log.items() if any(goal_kw in c.lower() for c in contents)}
+        # 配對與算天數用同一個函式，這次打卡才會算進去
+        checked_days = _goal_checked_days(member_log, matched_goal, user_goals)
         # 計算該目標的連續天數
         streak = 0
         for d in range(day, 0, -1):
@@ -225,20 +249,18 @@ def _goal_keyword(goal: str) -> str:
     return key or goal
 
 
-def _goal_days(log: dict, goal: str, total: int) -> int:
-    """Count days where any check-in content mentions the goal keyword."""
-    kw = _goal_keyword(goal).lower()
-    count = 0
-    for contents in log.values():
-        if any(kw in c.lower() for c in contents):
-            count += 1
-    return count
+def _goal_days(log: dict, goal: str, total: int, all_goals=None) -> int:
+    """Count days that count toward this goal (same matching as goal_tracker)."""
+    return len(_goal_checked_days(log, goal, all_goals))
 
 
 def handle_view_goals():
     cycle_id, day, total = get_cycle_info()
-    goals = get_goals(cycle_id)
-    stats = get_checkin_stats(cycle_id)
+    try:
+        goals = get_goals(cycle_id, strict=True)
+        stats = get_checkin_stats(cycle_id, strict=True)
+    except SheetsUnavailable:
+        return _SHEETS_DOWN_MSG
 
     if not goals and not stats:
         return (
@@ -247,7 +269,10 @@ def handle_view_goals():
             f"可設 3–5 個目標"
         )
 
-    log = get_checkin_log(cycle_id)
+    try:
+        log = get_checkin_log(cycle_id, strict=True)
+    except SheetsUnavailable:
+        return _SHEETS_DOWN_MSG
     completed = get_completed_goals(cycle_id)
     lines = [f"🎯 本週期目標（第 {day}/{total} 天）\n"]
     all_members = sorted(set(list(goals.keys()) + list(stats.keys())))
@@ -261,7 +286,7 @@ def handle_view_goals():
                 if is_goal_completed(member, g, completed):
                     lines.append(f"  ✅ {kw}｜已完成")
                 else:
-                    cnt = _goal_days(member_log, g, total)
+                    cnt = _goal_days(member_log, g, total, member_goals)
                     bar = "🟩" * cnt + "⬜" * max(0, total - cnt)
                     lines.append(f"  {kw}｜{bar} {cnt}/{total}")
         else:
@@ -274,7 +299,10 @@ def handle_view_goals():
 
 def handle_cycle_progress():
     cycle_id, day, total = get_cycle_info()
-    stats = get_checkin_stats(cycle_id)
+    try:
+        stats = get_checkin_stats(cycle_id, strict=True)
+    except SheetsUnavailable:
+        return _SHEETS_DOWN_MSG
     lines = [f"📅 十日週期第 {day}/{total} 天\n"]
     if stats:
         for member, days in sorted(stats.items()):
@@ -288,8 +316,11 @@ def handle_cycle_progress():
 
 def handle_today_checkins():
     cycle_id, day, total = get_cycle_info()
-    checkins = get_today_checkins(cycle_id)
-    goals = get_goals(cycle_id)
+    try:
+        checkins = get_today_checkins(cycle_id, strict=True)
+        goals = get_goals(cycle_id, strict=True)
+    except SheetsUnavailable:
+        return _SHEETS_DOWN_MSG
     if not checkins:
         return f"今天（第 {day} 天）還沒有人打卡！快去打卡 💪"
     lines = [f"📋 今日打卡（第 {day}/{total} 天）\n"]

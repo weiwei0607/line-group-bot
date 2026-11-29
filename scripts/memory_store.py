@@ -287,6 +287,8 @@ def compact_if_needed(llm=None) -> str:
                 break
             candidates = rows[: len(rows) - KEEP_RECENT]
             batch = _pick_batch(st["summary"], [(n, m) for _, n, m in candidates])
+            if not batch:
+                break
             # 新 watermark = 這批最後一則所在的列號（中間有空列時，筆數會比列數少）
             new_wm = candidates[len(batch) - 1][0]
             new_summary = None

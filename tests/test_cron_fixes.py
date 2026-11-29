@@ -15,7 +15,6 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 os.environ.setdefault("STATE_DB_PATH", os.path.join(tempfile.gettempdir(), "_test_state_cron.db"))
 os.environ.setdefault("LINE_CHANNEL_SECRET", "test-secret")
 os.environ.setdefault("LINE_CHANNEL_ACCESS_TOKEN", "test-token")
-os.environ.setdefault("LINE_GROUP_ID", "Ctestgroup")
 
 SCRIPTS = os.path.join(os.path.dirname(__file__), "..", "scripts")
 
@@ -182,7 +181,9 @@ class OtherScriptsPushFailureTest(PatchMixin, unittest.TestCase):
     def _run_line_group(self, send_result):
         self.patch(utils, "call_gemini", return_value=None)
         send = self.patch(utils, "send_line_message", return_value=send_result)
-        with contextlib.redirect_stdout(io.StringIO()):
+        # LINE_GROUP_ID 只在這裡設：設成全域預設會讓 commands.py 的群組檢查影響其他測試檔
+        with mock.patch.dict(os.environ, {"LINE_GROUP_ID": "Ctestgroup"}), \
+                contextlib.redirect_stdout(io.StringIO()):
             runpy.run_path(os.path.join(SCRIPTS, "line_group.py"), run_name="__main__")
         return send
 

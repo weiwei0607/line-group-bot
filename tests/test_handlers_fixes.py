@@ -56,6 +56,7 @@ class TestLinkAutoSaveDoesNotSwallow(unittest.TestCase):
             "小棉襖 你覺得這篇如何 https://example.com/a",
             "你看 @小棉襖 https://example.com/a",
             "機器人幫我看 https://example.com/a",
+            "https://example.com/a小棉襖你看一下",
         ):
             handled, save, reply = self._call(text)
             self.assertFalse(handled, text)
@@ -66,7 +67,7 @@ class TestLinkAutoSaveDoesNotSwallow(unittest.TestCase):
             "https://example.com/a",
             "看這個 https://example.com/a",
             # 網址本身含 bot 不算點名
-            "https://example.com/robot/小棉襖".replace("小棉襖", "x"),
+            "https://example.com/robot/x",
             "https://example.com/chatbot",
         ):
             handled, save, reply = self._call(text)

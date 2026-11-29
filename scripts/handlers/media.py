@@ -39,8 +39,8 @@ def handle_audio(event, configuration):
     def _run():
         # 背景執行緒的例外沒人接，不處理的話使用者只會看到「辨識中」就沒下文
         try:
-            from commands import _push_messages
             from api_helpers import shazam_identify
+            from commands import _push_messages
             result = shazam_identify(audio_bytes)
             _push_messages([{"type": "text", "text": result}])
         except Exception as exc:

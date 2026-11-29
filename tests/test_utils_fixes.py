@@ -206,7 +206,7 @@ class GroqBudgetTests(unittest.TestCase):
         self.env = mock.patch.dict(os.environ, {"GROQ_API_KEY": "gsk_FAKE", "GEMINI_API_KEY": FAKE_KEY})
         self.env.start()
         utils._alert_last.clear()
-        mock.patch.object(utils, "send_telegram_alert").start()
+        self.alert = mock.patch.object(utils, "send_telegram_alert").start()
         self.now = [1000.0]
         mock.patch.object(utils._time, "time", side_effect=lambda: self.now[0]).start()
         mock.patch.object(utils._time, "sleep", side_effect=lambda s: self._tick(s)).start()
@@ -238,6 +238,7 @@ class GroqBudgetTests(unittest.TestCase):
         self.assertGreaterEqual(self.gemini_calls[0], 6)  # Gemini 拿到夠用的時間
         spent_on_groq = sum(self.groq_calls)
         self.assertLessEqual(spent_on_groq, utils.GROQ_BUDGET)
+        self.alert.assert_called_once()  # 沒重試也要告警 Groq 逾時
         self.assertLessEqual(utils.GROQ_BUDGET + 6, utils.LLM_DEADLINE)
 
     def test_slow_5xx_then_timeout_stays_within_budget(self):

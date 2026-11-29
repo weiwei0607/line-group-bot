@@ -209,6 +209,21 @@ class TestReadFailure(SheetsCase):
         self.assertEqual(self.sheets.appends, [])
 
 
+    def test_checkin_recovers_when_caller_got_empty_goals(self):
+        # 呼叫端拿到 {}（讀取失敗或舊快取），但試算表裡其實有目標 → 照常打卡
+        gt._goals_cache[CYCLE] = (gt.time.time(), {})
+        with mock.patch.object(hg, "call_gemini", return_value="加油"):
+            reply = hg.handle_checkin("毛毛", "打卡 今天走了 8000 步", None)
+        self.assertIn("打卡成功", reply)
+        self.assertNotIn("你還沒設目標", reply)
+        self.assertEqual(self.sheets.appends[-1][0], "打卡")
+
+    def test_checkin_without_goals_still_prompts(self):
+        reply = hg.handle_checkin("二毛", "打卡 跑步", None)
+        self.assertIn("你還沒設目標", reply)
+        self.assertEqual(self.sheets.appends, [])
+
+
 # ── goals 3：set_goals 與 get_goals 取同一列 ──────────────
 class TestSetGoalsConsistency(SheetsCase):
     TABS = {

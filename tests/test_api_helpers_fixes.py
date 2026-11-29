@@ -163,7 +163,26 @@ class GuardCounterExampleTests(unittest.TestCase):
 class SmartTranslateTests(unittest.TestCase):
     def setUp(self):
         api_helpers._TRANSLATE_CACHE.clear()
+        api_helpers._translate_down_until.clear()
         self.addCleanup(api_helpers._TRANSLATE_CACHE.clear)
+        self.addCleanup(api_helpers._translate_down_until.clear)
+
+    def test_failing_rapidapi_source_is_skipped_for_a_while(self):
+        # RapidAPI 壞掉時不要每一句都先白等兩次再走 Gemini
+        with mock.patch.object(api_helpers, "RAPIDAPI_KEYS", ["rk-test"]), \
+                mock.patch.object(api_helpers.requests, "post", return_value=FakeResp(403, {})) as post, \
+                mock.patch.object(api_helpers.requests, "get", return_value=FakeResp(410, {})) as get, \
+                mock.patch.object(api_helpers, "call_gemini", side_effect=["一", "二", "三"]):
+            self.assertEqual(api_helpers.smart_translate("one"), "一")
+            self.assertEqual(api_helpers.smart_translate("two"), "二")
+            self.assertEqual(post.call_count, 1)
+            self.assertEqual(get.call_count, 1)
+            # 冷卻時間過了會再試一次
+            for k in api_helpers._translate_down_until:
+                api_helpers._translate_down_until[k] = 0
+            self.assertEqual(api_helpers.smart_translate("three"), "三")
+            self.assertEqual(post.call_count, 2)
+            self.assertEqual(get.call_count, 2)
 
     def test_rapidapi_path_is_actually_called(self):
         ok = FakeResp(200, {"translatedTexts": ["土星有環"]})

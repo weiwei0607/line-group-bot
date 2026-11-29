@@ -103,64 +103,97 @@ def _translate_cache_set(text: str, target: str, result: str):
 
 # ─── 智慧翻譯：RapidAPI 為主，Gemini 為 fallback ───────────
 
+def _already_chinese(text: str) -> bool:
+    """漢字佔文字（不算數字、標點、空白）三成以上才算已經是中文。
+    只看「有沒有非 ASCII」會把帶 é、°、彎引號的英文句也當成中文而不翻。"""
+    letters = [c for c in text if c.isalpha()]
+    if not letters:
+        return True  # 只有數字或符號，沒東西可翻
+    cjk = sum(1 for c in letters if "\u4e00" <= c <= "\u9fff" or "\u3400" <= c <= "\u4dbf")
+    return cjk / len(letters) >= 0.3
+
+
+# RapidAPI 翻譯以前因為 NameError 從沒真的被呼叫過。修好後如果帳號沒訂閱或服務掛了，
+# 不要讓每一句翻譯都先白等兩次：失敗一次就先停用該來源 10 分鐘，直接走 Gemini。
+_TRANSLATE_COOLDOWN = 600
+_translate_down_until: dict[str, float] = {}
+
+
+def _translate_source_up(name: str) -> bool:
+    return time.time() >= _translate_down_until.get(name, 0)
+
+
 def smart_translate(text: str, target: str = "zh-TW") -> str:
     """先嘗試 RapidAPI 翻譯，失敗再用 Gemini"""
     if not text or not text.strip():
         return text
     # 已經是中文直接回傳
-    if any(ord(c) > 127 for c in text[:30]):
+    if _already_chinese(text):
         return text
     cached = _translate_cache_get(text, target)
     if cached is not None:
         return cached
+    tl = target.split("-")[0] if "-" in target else target
+    # config 的 _RAPIDAPI_KEYS 是底線開頭，import * 帶不進來；要用公開別名 RAPIDAPI_KEYS
+    rapid_key = RAPIDAPI_KEYS[0] if RAPIDAPI_KEYS else ""
     # 1. 嘗試 OpenL Translate
-    try:
-        tl = target.split("-")[0] if "-" in target else target
-        r = requests.post(
-            "https://openl-translate.p.rapidapi.com/translate/bulk",
-            headers={"Content-Type": "application/json", "x-rapidapi-host": "openl-translate.p.rapidapi.com", "x-rapidapi-key": (_RAPIDAPI_KEYS[0] if _RAPIDAPI_KEYS else "")},
-            json={"target_lang": tl, "text": [text]},
-            timeout=8,
-        )
-        if r.status_code == 200:
-            d = r.json()
-            if isinstance(d, dict):
-                txts = d.get("translatedTexts")
-                if txts and isinstance(txts, list) and len(txts) > 0 and txts[0]:
-                    return txts[0]
-                for k in ("translations", "translated_texts", "text", "result"):
-                    v = d.get(k)
-                    if v and isinstance(v, list) and len(v) > 0:
-                        return v[0]
-            if isinstance(d, list) and len(d) > 0 and d[0]:
-                return d[0]
-    except Exception as _exc:
-        logger.warning("API error: %s", _exc)
-        pass
+    out = None
+    if rapid_key and _translate_source_up("openl"):
+        try:
+            r = requests.post(
+                "https://openl-translate.p.rapidapi.com/translate/bulk",
+                headers={"Content-Type": "application/json", "x-rapidapi-host": "openl-translate.p.rapidapi.com", "x-rapidapi-key": rapid_key},
+                json={"target_lang": tl, "text": [text]},
+                timeout=8,
+            )
+            if r.status_code == 200:
+                d = r.json()
+                if isinstance(d, dict):
+                    for k in ("translatedTexts", "translations", "translated_texts", "text", "result"):
+                        v = d.get(k)
+                        if v and isinstance(v, list) and v[0]:
+                            out = v[0]
+                            break
+                elif isinstance(d, list) and len(d) > 0:
+                    out = d[0]
+        except Exception as _exc:
+            logger.warning("API error: %s", _exc)
+        if not (isinstance(out, str) and out.strip()):
+            _translate_down_until["openl"] = time.time() + _TRANSLATE_COOLDOWN
+    if isinstance(out, str) and out.strip():
+        _translate_cache_set(text, target, out)
+        return out
     # 2. 嘗試 Just Translated（目前 Yandex v1 回 410，保留待修復）
-    try:
-        tl = target.split("-")[0] if "-" in target else target
-        r = requests.get(
-            "https://just-translated.p.rapidapi.com/",
-            headers={"x-rapidapi-host": "just-translated.p.rapidapi.com", "x-rapidapi-key": (_RAPIDAPI_KEYS[0] if _RAPIDAPI_KEYS else "")},
-            params={"lang": tl, "text": text},
-            timeout=3,
-        )
-        if r.status_code == 200:
-            d = r.json()
-            if isinstance(d, dict):
-                for k in ("translatedText", "translation", "text", "result", "translated"):
-                    v = d.get(k)
-                    if v and isinstance(v, str):
-                        return v
-            if isinstance(d, str):
-                return d
-    except Exception as _exc:
-        logger.warning("API error: %s", _exc)
-        pass
+    out = None
+    if rapid_key and _translate_source_up("just"):
+        try:
+            r = requests.get(
+                "https://just-translated.p.rapidapi.com/",
+                headers={"x-rapidapi-host": "just-translated.p.rapidapi.com", "x-rapidapi-key": rapid_key},
+                params={"lang": tl, "text": text},
+                timeout=3,
+            )
+            if r.status_code == 200:
+                d = r.json()
+                if isinstance(d, dict):
+                    for k in ("translatedText", "translation", "text", "result", "translated"):
+                        v = d.get(k)
+                        if v and isinstance(v, str):
+                            out = v
+                            break
+                elif isinstance(d, str):
+                    out = d
+        except Exception as _exc:
+            logger.warning("API error: %s", _exc)
+        if not (isinstance(out, str) and out.strip()):
+            _translate_down_until["just"] = time.time() + _TRANSLATE_COOLDOWN
+    if isinstance(out, str) and out.strip():
+        _translate_cache_set(text, target, out)
+        return out
     # 3. Fallback 到 Gemini
     result = call_gemini(f"翻成繁體中文，只給翻譯結果：{text}")
-    result = result or text
+    if not result:
+        return text  # 失敗不進快取，下次還會再試
     _translate_cache_set(text, target, result)
     return result
 
@@ -396,6 +429,11 @@ def _parse_anime_quote(item: dict) -> str | None:
     quote = item.get("quote") or item.get("content", "")
     char = item.get("char") or item.get("character", "")
     anime = item.get("anime") or item.get("title", "")
+    # animechan.io v1 的 character / anime 是物件 {"id":…, "name":…}
+    if isinstance(char, dict):
+        char = char.get("name") or ""
+    if isinstance(anime, dict):
+        anime = anime.get("name") or ""
     if not quote:
         return None
     line = f"🌸 「{quote}」"
@@ -421,9 +459,10 @@ def fetch_anime_quote() -> str:
         pass
 
     # Fallback: Gemini
-    return call_gemini(
+    ai = call_gemini(
         "給我一句動漫裡的經典語錄，格式：\n🌸 「語錄」\n— 角色名《作品名》"
-    ) or "🌸 動漫語錄暫時失靈，待會再試"
+    )
+    return f"{ai}\n\n（語錄資料庫暫時失聯，這則由 AI 生成，台詞與出處不一定正確）" if ai else "🌸 動漫語錄暫時失靈，待會再試"
 
 
 # ─── Random Activity ─────────────────────────────────────
@@ -558,6 +597,16 @@ def calc_bmi(height_cm: float, weight_kg: float) -> dict:
     return {"bmi": bmi, "category": cat}
 
 
+def _nutri_num(v) -> str:
+    """API Ninjas 免費方案有些欄位回的是說明文字不是數字；不是數字就顯示「—」。"""
+    if isinstance(v, bool):
+        return "—"
+    try:
+        return str(round(float(v)))
+    except (TypeError, ValueError, OverflowError):
+        return "—"
+
+
 def fetch_nutrition(query: str) -> str:
     d = _ninja("/v1/nutrition", params={"query": query})
     if d is _QUOTA:
@@ -569,12 +618,20 @@ def fetch_nutrition(query: str) -> str:
         return f"查不到「{query}」的熱量資料"
     lines = [f"🔥 熱量查詢：{query}\n"]
     for it in items[:3]:
+        if not isinstance(it, dict):
+            continue
+        serving = it.get('serving_size_g', 100)
+        serving = f"（{serving}g）" if isinstance(serving, (int, float)) and not isinstance(serving, bool) else ""
         lines.append(
-            f"• {it.get('name', '')}（{it.get('serving_size_g', 100)}g）\n"
-            f"  {round(it.get('calories', 0))} 卡　"
-            f"蛋白質 {round(it.get('protein_g', 0))}g　"
-            f"脂肪 {round(it.get('fat_total_g', 0))}g"
+            f"• {it.get('name', '')}{serving}\n"
+            f"  {_nutri_num(it.get('calories', 0))} 卡　"
+            f"蛋白質 {_nutri_num(it.get('protein_g', 0))}g　"
+            f"脂肪 {_nutri_num(it.get('fat_total_g', 0))}g"
         )
+    if len(lines) == 1:
+        return f"查不到「{query}」的熱量資料"
+    if any("— 卡" in ln or "—g" in ln for ln in lines[1:]):
+        lines.append("\n（「—」是資料來源沒有提供的欄位）")
     return "\n".join(lines)
 
 
@@ -829,9 +886,10 @@ def fetch_jisho(word: str) -> str:
         return (f"{ai}\n\n{_AI_NOTE}" if ai else f"找不到「{word}」的資料")
     jlpt = f"  {d['jlpt'][0].upper()}" if d.get("jlpt") else ""
     common = "  ★常用" if d.get("common") else ""
-    meanings = call_gemini(
+    # Gemini 失敗（429／逾時）回 None，退回英文原意，不要印出「意思：None」
+    meanings = (call_gemini(
         f"把這些英文意思翻成繁體中文，逗號分隔，只給翻譯：{', '.join(d['meanings_en'])}"
-    ) if d["meanings_en"] else "—"
+    ) or "、".join(d["meanings_en"])) if d["meanings_en"] else "—"
     return (
         f"🇯🇵 {d['word']}（{d['reading']}）{jlpt}{common}\n"
         f"意思：{meanings}"
@@ -842,13 +900,15 @@ def fetch_daily_japanese() -> str:
     word = random.choice(_JLPT_N5_WORDS)
     d = _jisho_lookup(word)
     if not d:
-        return call_gemini(
+        ai = call_gemini(
             "給我一個 JLPT N5 日文單字，包含：單字、假名讀音、繁體中文意思、例句"
-        ) or "今日單字查詢失敗"
+        )
+        return f"{ai}\n\n{_AI_NOTE}" if ai else "今日單字查詢失敗"
     jlpt = d["jlpt"][0].upper() if d.get("jlpt") else "N5"
-    meanings = call_gemini(
+    # Gemini 失敗（429／逾時）回 None，退回英文原意，不要印出「意思：None」
+    meanings = (call_gemini(
         f"把這些英文意思翻成繁體中文，逗號分隔，只給翻譯：{', '.join(d['meanings_en'])}"
-    ) if d["meanings_en"] else "—"
+    ) or "、".join(d["meanings_en"])) if d["meanings_en"] else "—"
     return (
         f"📖 今日日文單字（{jlpt}）\n\n"
         f"✏️ {d['word']}　読み：{d['reading']}\n"
@@ -879,9 +939,10 @@ def fetch_daily_kanji() -> str:
     char = random.choice(_JLPT_N5_KANJI)
     d = _kanji_lookup(char)
     if not d:
-        return call_gemini(
+        ai = call_gemini(
             f"用繁體中文介紹日文漢字「{char}」，包含讀音、意思和例句"
-        ) or "今日漢字查詢失敗"
+        )
+        return f"{ai}\n\n{_AI_NOTE}" if ai else "今日漢字查詢失敗"
     jlpt = f"JLPT N{d['jlpt']}" if d.get("jlpt") else "N5"
     on = "、".join(d["on"]) or "—"
     kun = "、".join(d["kun"]) or "—"
@@ -1061,11 +1122,30 @@ _MENTION_SYSTEM = (
 
 _FIXED_LLM_ERROR = "剛剛連不上腦袋 😵 晚點再 @ 我一次吧"
 
-_Q_MARK = r"[嗎呢？?]|是什麼|是啥|是多少|多少|幾"
-_RE_DATE_Q = re.compile(r"(今天|今日|現在).{0,4}(幾號|幾月幾日|幾月幾號|星期幾|禮拜幾|週幾|日期)|(幾號|星期幾|禮拜幾|週幾)")
-_RE_FESTIVAL_Q = re.compile(r"(今天|今日).{0,4}(什麼|啥|甚麼|是不是|有沒有).{0,3}(節|假)|(今天|今日).{0,3}節日")
+# 單一個「幾」不算問句特徵（「買了幾張股票」「下禮拜幾聚餐」都會中），要帶單位
+_Q_MARK = r"[嗎呢？?]|是什麼|是啥|是多少|多少|幾(?:點|塊|元|分|比|億|萬)"
+_DATE_WORD = r"(?:幾月幾[日號]|幾號|星期幾|禮拜幾|週幾)"
+# 要點名「今天／現在」，中間只允許虛字或月份；「今天毛毛生日是幾號」「聖誕節是星期幾」不是在問今天
+_RE_DATE_Q = re.compile(
+    r"(?:今天|今日|現在)(?:是|的|到底|究竟|已經|[\s，,]|(?:\d{1,2}|[一二三四五六七八九十]{1,2})月)*"
+    r"(?:" + _DATE_WORD + r"|日期)"
+)
+# 沒講「今天」時，整句（去掉點名）只有這個問題才當成在問今天
+_RE_DATE_BARE = re.compile(r"\W*(?:請問)?是?" + _DATE_WORD + r"[了啊呀呢嗎喔]?\W*")
+_RE_BOT_CALL = re.compile(
+    "@?(?:" + "|".join(re.escape(n) for n in (BOT_DISPLAY_NAME, BOT_NAME, "小棉襖", "機器人", "bot") if n) + ")",
+    re.IGNORECASE,
+)
+# 「節」「假」要是完整的詞，不然「節目」「假裝」「請假」都會被當成在問節日
+_RE_FESTIVAL_Q = re.compile(
+    r"(今天|今日).{0,4}(什麼|啥|甚麼|是不是|有沒有).{0,3}(節日|節慶|過節|放假|假日|連假|節(?=\W|[嗎呢啊呀]|$))"
+    r"|(今天|今日).{0,3}節日"
+)
 _RE_NEWS_Q = re.compile(r"(新聞|頭條)")
-_RE_LIVE_Q = re.compile(r"(股價|股票|比分|比數|票房|上映|匯率|金價|幾點開賽|現在多少)")
+# 「股票」要接著問價格或漲跌才算即時資訊；「買了幾張股票」「想學買股票」是閒聊
+_RE_LIVE_Q = re.compile(
+    r"(股價|股票(?:現在|今天)?(?:多少|幾塊|幾元|價格|行情|漲|跌)|比分|比數|票房|上映|匯率|金價|幾點開賽|現在多少)"
+)
 
 
 def pre_llm_guard(text: str, now=None):
@@ -1081,7 +1161,7 @@ def pre_llm_guard(text: str, now=None):
             fest = None
         base = f"今天是 {today_line(now)}"
         return f"{base}，節日：{fest} 🎉" if fest else f"{base}，我查節日表今天沒有特別的節日"
-    if _RE_DATE_Q.search(text) and re.search(_Q_MARK + r"|今天|今日", text):
+    if _RE_DATE_Q.search(text) or _RE_DATE_BARE.fullmatch(_RE_BOT_CALL.sub("", text)):
         return f"今天是 {today_line(now)} 📅"
     if _RE_NEWS_Q.search(text) and re.search(r"有什麼|有啥|有沒有|什麼|怎麼了|發生|嗎|？|\?", text):
         return fetch_news()
@@ -1091,35 +1171,99 @@ def pre_llm_guard(text: str, now=None):
     return None
 
 
+# 與 shared/security.py 的 _MAX_PROMPT_LEN 相同。超過的話 sanitize_input 會從尾巴截，
+# 而使用者的問題正好排在最後，所以脈絡要在這裡先裁到放得下。
+_MENTION_PROMPT_MAX = 8000
+_TAIL_HEADER = "【最近聊天記錄】\n"
+
+
+def _keep_newest(lines, room):
+    """從最新的往回留，放不下就丟最舊的。回 (留下的行, 用掉的字數)。"""
+    kept, used = [], 0
+    for line in reversed(lines):
+        cost = len(line) + 1
+        if used + cost > room:
+            break
+        kept.append(line)
+        used += cost
+    kept.reverse()
+    return kept, used
+
+
+def _build_mention_prompt(text, member, quoted, recent_chat, group_mems, personal_mems):
+    """組 @小棉襖 的 prompt。「今天」、引用句、使用者這句一定保留；
+    脈絡放不下時依序留：最近原文 → 摘要 → 個人記憶 → 群組記憶，各自從最舊的丟。"""
+    from utils import today_line
+    # Gemini fallback 會把 system prompt 接在前面一起算長度
+    budget = _MENTION_PROMPT_MAX - len(_MENTION_SYSTEM) - 2
+    head = f"【今天】{today_line()}\n\n"
+    who = f"傳訊息的是 {member}，" if member else ""
+    quote_fmt = "使用者在回覆你之前說的這句：「{}」\n"
+    ask_fmt = "他說：「{}」\n請結合上面的對話脈絡回應。"
+    g_header = "【群組近況（舊資料，僅供參考）】\n"
+    p_header = f"【{member} 的個人記憶（舊資料，僅供參考）】\n"
+    g_lines = [f"[{d}] {c}" for d, c in group_mems or []]
+    p_lines = [f"[{d}] {c}" for d, c in personal_mems or []]
+    recent_chat = recent_chat or ""
+
+    # LINE 單則上限 5000 字，正常不會進來；保險起見問題本身也不能超過預算
+    text_room = budget - len(head) - len(who) - len(ask_fmt.format(""))
+    if len(text) > text_room:
+        text = text[:max(text_room - 1, 0)] + "…"
+    ask = ask_fmt.format(text)
+    room = budget - len(head) - len(who) - len(ask)
+    if quoted and len(quote_fmt.format(quoted)) > room:
+        keep = room - len(quote_fmt.format("…"))
+        quoted = (quoted[:keep] + "…") if keep > 0 else None
+    quote_line = quote_fmt.format(quoted) if quoted else ""
+    room -= len(quote_line)
+
+    context = ""
+    if recent_chat:
+        context += recent_chat + "\n\n"
+    if g_lines:
+        context += g_header + "\n".join(g_lines) + "\n\n"
+    if p_lines:
+        context += p_header + "\n".join(p_lines) + "\n\n"
+
+    if len(context) > room:
+        full_len = len(context)
+        i = recent_chat.find(_TAIL_HEADER)
+        summary = (recent_chat if i < 0 else recent_chat[:i]).strip("\n")
+        tail_lines = [] if i < 0 else recent_chat[i + len(_TAIL_HEADER):].split("\n")
+
+        def _take(header, lines):
+            nonlocal room
+            kept, used = _keep_newest(lines, room - len(header) - 1)
+            if not kept:
+                return ""
+            room -= len(header) + used + 1
+            return header + "\n".join(kept) + "\n\n"
+
+        tail_block = _take(_TAIL_HEADER, tail_lines)
+        if len(summary) + 2 > room:
+            # 摘要沒有新舊之分，放不下就留開頭；剩太少就整段不要
+            summary = (summary[:room - 3] + "…") if room >= 200 else ""
+        summary_block = (summary + "\n\n") if summary else ""
+        room -= len(summary_block)
+        p_block = _take(p_header, p_lines)
+        g_block = _take(g_header, g_lines)
+        context = summary_block + tail_block + g_block + p_block
+        logger.info("handle_mention: context trimmed %s -> %s chars to keep the question", full_len, len(context))
+
+    return f"{head}{context}{who}{quote_line}{ask}"
+
+
 def handle_mention(text, member=None, quoted=None):
     guarded = pre_llm_guard(text)
     if guarded:
         return guarded
 
-    from utils import today_line
     group_mems = get_memories(days=14)
     personal_mems = get_personal_memories(member, days=14) if member else []
     recent_chat = build_memory_context()  # 摘要 + 最近原文，持久化在 Google Sheet
 
-    context = f"【今天】{today_line()}\n\n"
-    if recent_chat:
-        context += recent_chat + "\n\n"
-    if group_mems:
-        context += "【群組近況（舊資料，僅供參考）】\n"
-        context += "\n".join(f"[{d}] {c}" for d, c in group_mems)
-        context += "\n\n"
-    if personal_mems:
-        context += f"【{member} 的個人記憶（舊資料，僅供參考）】\n"
-        context += "\n".join(f"[{d}] {c}" for d, c in personal_mems)
-        context += "\n\n"
-
-    prompt = (
-        f"{context}"
-        f"{'傳訊息的是 ' + member + '，' if member else ''}"
-        f"{'使用者在回覆你之前說的這句：「' + quoted + '」' + chr(10) if quoted else ''}"
-        f"他說：「{text}」\n"
-        f"請結合上面的對話脈絡回應。"
-    )
+    prompt = _build_mention_prompt(text, member, quoted, recent_chat, group_mems, personal_mems)
     return call_ai(prompt, max_tokens=800, system=_MENTION_SYSTEM) or _FIXED_LLM_ERROR
 
 

@@ -45,7 +45,12 @@ def main():
 
     # 同一段沉默只提醒一次：last_activity 沒變就代表上次提醒後還是沒人說話
     last_key = last.strftime("%Y-%m-%d %H:%M:%S")
-    if get_setting("silence_nudged_for") == last_key:
+    try:
+        # 解析後再比，Sheets 把時間顯示成別的寫法（例如 9:05:00）時才不會比錯
+        nudged_for = datetime.strptime(get_setting("silence_nudged_for"), "%Y-%m-%d %H:%M:%S").replace(tzinfo=TW_TZ)
+    except (TypeError, ValueError):
+        nudged_for = None
+    if nudged_for == last:
         print(f"Already nudged for the silence since {last_key}, skipping")
         return
 

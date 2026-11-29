@@ -3,6 +3,8 @@
 import html as _html
 import logging
 import random
+import re
+import unicodedata
 import requests
 from state import quiz_get, quiz_set, quiz_delete
 from goal_tracker import add_quiz_score
@@ -21,9 +23,14 @@ def _smart_translate(text: str) -> str:
     return smart_translate(text)
 
 
+def _norm_answer(s) -> str:
+    """答案比對用：全形轉半形、轉小寫、去掉空白與標點。"""
+    s = unicodedata.normalize("NFKC", "" if s is None else str(s)).lower()
+    return re.sub(r'[\W_]+', '', s)
+
+
 def handle_quiz(text: str, group_id: str, member_label: str) -> str | None:
     """Handle quiz commands. Returns reply_text or None."""
-    import re
 
     if text == "來一題":
         question, answer, cat, wrong = "", "", "", []
@@ -101,9 +108,15 @@ def handle_quiz(text: str, group_id: str, member_label: str) -> str | None:
         gid = group_id or "default"
         qstate = quiz_get(gid)
         if qstate:
-            user_ans = m.group(1).strip().lower()
-            correct = qstate["answer"].lower()
-            if correct in user_ans or user_ans in correct:
+            # 正規化後要整個相等才算對（子字串比對會讓「答 a」這種單一字元也過關）
+            user_ans = _norm_answer(m.group(1))
+            correct = _norm_answer(qstate.get("answer"))
+            letter = (qstate.get("correct_letter") or "").lower()
+            if letter and user_ans in ("a", "b", "c", "d"):
+                is_correct = user_ans == letter  # 選擇題也可以用「答 B」
+            else:
+                is_correct = bool(correct) and user_ans == correct
+            if is_correct:
                 quiz_delete(gid)
                 new_score = add_quiz_score(member_label)
                 return f"🎉 答對了！答案是：{qstate['answer']}\n{member_label} 本週答對 {new_score} 題！"

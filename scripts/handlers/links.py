@@ -106,11 +106,13 @@ def _append_row(row):
         return False
 
 
+# 只收 ASCII 的網址字元：中文和全形標點（，。！？）」…）常直接黏在網址後面，不能算進網址
+_URL_RE = re.compile(r"https?://[A-Za-z0-9\-._~:/?#@!$&'()*+,;=%]+")
+
+
 def extract_urls(text: str) -> list[str]:
-    # 只收 ASCII 的網址字元：中文和全形標點（，。！？）」…）常直接黏在網址後面，不能算進網址
-    pattern = r"https?://[A-Za-z0-9\-._~:/?#@!$&'()*+,;=%]+"
     found = []
-    for url in re.findall(pattern, text):
+    for url in _URL_RE.findall(text):
         url = url.rstrip(".,;:!?'")
         # 「(https://…)」這種包在括號裡的，結尾多出來的 ) 不是網址的一部分
         while url.endswith(")") and url.count(")") > url.count("("):
@@ -278,7 +280,7 @@ _COMMAND_PREFIX_RE = re.compile(
 
 def _mentions_bot(text: str) -> bool:
     """跟 commands.py 判斷「被點名」用同一組字，但先拿掉網址（網址裡剛好有 bot 不算）。"""
-    rest = re.sub(r"https?://\S+", " ", text)
+    rest = _URL_RE.sub(" ", text)
     names = ["小棉襖", "機器人"]
     try:
         from config import BOT_NAME, BOT_DISPLAY_NAME

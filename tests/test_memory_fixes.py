@@ -234,7 +234,7 @@ class WatermarkTests(MemBase):
         self.sheet.add("a", 15)
         self.sheet.log.append(["t", "m"])          # 第 17 列：訊息欄是空的，Sheets 只回 2 欄
         self.sheet.log += [["t", "m", f"a{i:04d}"] for i in range(16, 31)]   # a0030 在第 32 列
-        self.sheet.add("b", 20)
+        self.sheet.add("b", 10)
         got = []
         self.assertEqual(ms.compact_if_needed(llm=lambda p: got.append(p) or "• 第一版摘要內容喔喔喔"), "compacted")
         self.assertIn("a0030", got[0])
