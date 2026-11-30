@@ -38,6 +38,11 @@ class GoogleAuthError(RuntimeError):
     pass
 
 
+class SheetsUnavailable(Exception):
+    """Google 授權或 Sheets 讀取失敗。用來和「真的沒資料」區分。"""
+    pass
+
+
 def _get_token():
     now = time.time()
     with _token_lock:
@@ -98,6 +103,7 @@ def _now():
 # ─── Retry helper ─────────────────────────────────────────
 
 from shared.retry import retry_http
+from shared.sheets_safe import safe_cell
 
 def _retry_http(fn, max_retries=3, backoff=2):
     return retry_http(max_retries=max_retries, backoff=backoff)(fn)()
@@ -110,7 +116,36 @@ def _sheets_get(token, range_):
     r = _retry_http(
         lambda: requests.get(url, headers={"Authorization": f"Bearer {token}"}, timeout=10)
     )
+    if not r.ok:
+        # 讀不到不能回 []，否則呼叫端會當成「沒資料」（訊息不帶網址，避免試算表 ID 外流）
+        raise SheetsUnavailable(f"Sheets 讀取失敗 HTTP {r.status_code}（{range_.split('!')[0]}）")
     return r.json().get("values", [])
+
+
+def _read_failed(what: str, exc: Exception, strict: bool) -> None:
+    """讀取失敗一定寫 log；strict=True 時丟 SheetsUnavailable，否則由呼叫端回空值（相容舊行為）。"""
+    detail = str(exc) if isinstance(exc, (SheetsUnavailable, GoogleAuthError)) else ""
+    logging.warning("%s 讀取失敗：%s %s", what, type(exc).__name__, detail)
+    if strict:
+        if isinstance(exc, SheetsUnavailable):
+            raise exc
+        raise SheetsUnavailable(f"{what} 讀取失敗：{type(exc).__name__} {detail}".strip()) from exc
+
+
+def sheets_preflight() -> None:
+    """排程腳本推播前先呼叫：Google 授權或一次簡單讀取失敗就丟 SheetsUnavailable。"""
+    if not GOAL_SHEET_ID:
+        raise SheetsUnavailable("GOAL_SHEET_ID 未設定")
+    try:
+        token = _get_token()
+        _sheets_get(token, "目標!A1:A1")
+    except SheetsUnavailable:
+        raise
+    except GoogleAuthError as exc:
+        raise SheetsUnavailable(str(exc)) from exc
+    except Exception as exc:
+        # 例外字串可能含網址，只留類別名稱
+        raise SheetsUnavailable(f"Sheets 無法連線：{type(exc).__name__}") from exc
 
 
 def _sheets_append(token, range_, values):
@@ -218,11 +253,11 @@ def set_nickname(user_id, nickname):
         token, rows = _get_nickname_rows()
         for i, row in enumerate(rows[1:], 2):
             if len(row) >= 1 and row[0] == user_id:
-                _sheets_update(token, f"暱稱!B{i}", [[nickname]])
+                _sheets_update(token, f"暱稱!B{i}", [[safe_cell(nickname)]])
                 _nickname_cache[user_id] = (time.time(), nickname)
                 _trim_cache(_nickname_cache, _NICKNAME_MAX)
                 return True
-        _sheets_append(token, "暱稱!A:C", [[user_id, nickname, ""]])
+        _sheets_append(token, "暱稱!A:C", [[user_id, safe_cell(nickname), ""]])
         _nickname_cache[user_id] = (time.time(), nickname)
         _trim_cache(_nickname_cache, _NICKNAME_MAX)
         return True
@@ -308,6 +343,24 @@ def get_all_nicknames() -> list[tuple[str, str]]:
 
 # ─── Goals ────────────────────────────────────────────────
 
+# 網址到空白或全形分隔符（、；）為止
+_GOAL_URL_RE = re.compile(r'https?://[^\s、；]+')
+
+
+def _split_goals(text: str, sep_pattern: str) -> list:
+    """用 sep_pattern 把目標字串切開，但網址裡的「/」不算分隔符。
+    先把網址換成佔位符，切完再放回去。"""
+    urls = []
+
+    def _hide(m):
+        urls.append(m.group(0))
+        return f"\x00{len(urls) - 1}\x00"
+
+    hidden = _GOAL_URL_RE.sub(_hide, text)
+    parts = re.split(sep_pattern, hidden)
+    return [re.sub(r'\x00(\d+)\x00', lambda m: urls[int(m.group(1))], p) for p in parts]
+
+
 def set_goals(member, goals: list, cycle_id: str | None = None) -> bool:
     if not GOAL_SHEET_ID:
         return False
@@ -318,14 +371,25 @@ def set_goals(member, goals: list, cycle_id: str | None = None) -> bool:
         now_str = _now().strftime("%Y-%m-%d %H:%M")
         goals_str = " / ".join(g.strip() for g in goals if g.strip())
 
+        goals_str = safe_cell(goals_str)
+        # 讀取失敗時 _sheets_get 會丟例外，直接中止，不會多 append 一列重複資料
         rows = _sheets_get(token, "目標!A:D")
-        for i, row in enumerate(rows[1:], 2):
-            if len(row) >= 2 and row[0] == cycle_id and row[1] == member:
-                _sheets_update(token, f"目標!C{i}:D{i}", [[goals_str, now_str]])
-                _goals_cache.pop(cycle_id, None)
-                return True
+        matches = [i for i, row in enumerate(rows[1:], 2)
+                   if len(row) >= 2 and row[0] == cycle_id and row[1] == member]
+        if matches:
+            # get_goals 取同週期同成員的最後一列，這裡以同一列為準
+            last = matches[-1]
+            _sheets_update(token, f"目標!C{last}:D{last}", [[goals_str, now_str]])
+            _goals_cache.pop(cycle_id, None)
+            # 更早的重複列一併同步，試算表上不留舊目標；失敗不影響結果
+            for i in matches[:-1]:
+                try:
+                    _sheets_update(token, f"目標!C{i}:D{i}", [[goals_str, now_str]])
+                except Exception as exc:
+                    logging.warning("set_goals：重複列 %s 同步失敗：%s", i, type(exc).__name__)
+            return True
 
-        _sheets_append(token, "目標!A:D", [[cycle_id, member, goals_str, now_str]])
+        _sheets_append(token, "目標!A:D", [[cycle_id, safe_cell(member), goals_str, now_str]])
         _goals_cache.pop(cycle_id, None)
         return True
     except Exception:
@@ -334,8 +398,9 @@ def set_goals(member, goals: list, cycle_id: str | None = None) -> bool:
         return False
 
 
-def get_goals(cycle_id=None) -> dict:
-    """Returns {member: [goal1, goal2, ...]}"""
+def get_goals(cycle_id=None, strict: bool = False) -> dict:
+    """Returns {member: [goal1, goal2, ...]}
+    讀取失敗時回 {}（不快取）；strict=True 則丟 SheetsUnavailable。"""
     if not GOAL_SHEET_ID:
         return {}
     if cycle_id is None:
@@ -352,12 +417,13 @@ def get_goals(cycle_id=None) -> dict:
         result = {}
         for row in rows[1:]:
             if len(row) >= 3 and row[0] == cycle_id:
-                goals = [g.strip() for g in row[2].split("/") if g.strip()]
+                goals = [g.strip() for g in _split_goals(row[2], "/") if g.strip()]
                 result[row[1]] = goals
         _goals_cache[cycle_id] = (time.time(), result)
         _trim_cache(_goals_cache, _GOALS_MAX)
         return result
-    except Exception:
+    except Exception as exc:
+        _read_failed("get_goals", exc, strict)
         return {}
 
 
@@ -373,7 +439,7 @@ def add_checkin(member, content) -> tuple:
         now = _now()
         cycle_id, day, total = get_cycle_info(now)
         date_str = now.strftime("%Y-%m-%d %H:%M")
-        _sheets_append(token, "打卡!A:E", [[date_str, cycle_id, day, member, content]])
+        _sheets_append(token, "打卡!A:E", [[date_str, cycle_id, day, safe_cell(member), safe_cell(content)]])
         return day, total
     except GoogleAuthError:
         return -1, -1
@@ -381,8 +447,8 @@ def add_checkin(member, content) -> tuple:
         return 0, 0
 
 
-def get_checkin_stats(cycle_id=None) -> dict:
-    """Returns {member: [day1, day2, ...]}"""
+def get_checkin_stats(cycle_id=None, strict: bool = False) -> dict:
+    """Returns {member: [day1, day2, ...]}（strict=True：讀取失敗丟 SheetsUnavailable）"""
     if not GOAL_SHEET_ID:
         return {}
     try:
@@ -399,12 +465,14 @@ def get_checkin_stats(cycle_id=None) -> dict:
                 if day not in result[member]:
                     result[member].append(day)
         return result
-    except Exception:
+    except Exception as exc:
+        _read_failed("get_checkin_stats", exc, strict)
         return {}
 
 
-def get_checkin_log(cycle_id=None) -> dict:
-    """Returns {member: {day: [content, ...]}} for content-based goal matching."""
+def get_checkin_log(cycle_id=None, strict: bool = False) -> dict:
+    """Returns {member: {day: [content, ...]}} for content-based goal matching.
+    （strict=True：讀取失敗丟 SheetsUnavailable）"""
     if not GOAL_SHEET_ID:
         return {}
     try:
@@ -418,12 +486,14 @@ def get_checkin_log(cycle_id=None) -> dict:
                 member, day, content = row[3], int(row[2]), row[4]
                 result.setdefault(member, {}).setdefault(day, []).append(content)
         return result
-    except Exception:
+    except Exception as exc:
+        _read_failed("get_checkin_log", exc, strict)
         return {}
 
 
-def get_today_checkins(cycle_id=None) -> dict:
-    """Returns {member: content} for today's check-ins only."""
+def get_today_checkins(cycle_id=None, strict: bool = False) -> dict:
+    """Returns {member: content} for today's check-ins only.
+    （strict=True：讀取失敗丟 SheetsUnavailable）"""
     if not GOAL_SHEET_ID:
         return {}
     try:
@@ -438,7 +508,8 @@ def get_today_checkins(cycle_id=None) -> dict:
             if len(row) >= 5 and row[1] == cycle_id and int(row[2]) == day:
                 result[row[3]] = row[4]
         return result
-    except Exception:
+    except Exception as exc:
+        _read_failed("get_today_checkins", exc, strict)
         return {}
 
 
@@ -507,9 +578,30 @@ def _goal_keyword(goal: str) -> str:
     return key or goal
 
 
-def _goal_days_from_log(member_log: dict, goal: str) -> int:
-    kw = _goal_keyword(goal).lower()
-    return sum(1 for contents in member_log.values() if any(kw in c.lower() for c in contents))
+def _checkin_matches_goal(content: str, goal: str) -> bool:
+    """打卡內容是否對應這個目標：目標關鍵字出現在打卡裡，或打卡內容本身是目標的一部分。"""
+    c = (content or "").strip().lower()
+    if not c:
+        return False
+    return _goal_keyword(goal).lower() in c or c in goal.lower()
+
+
+def _goal_checked_days(member_log: dict, goal: str, all_goals=None) -> set:
+    """回傳算進這個目標的打卡日。
+    對不上任何一個目標的打卡（例如「今天有做到」）算進該成員的全部目標，
+    不然天天打卡的人會被算成 0 天。all_goals 沒給時，只知道這一個目標。"""
+    goals = list(all_goals) if all_goals else [goal]
+    days = set()
+    for day, contents in member_log.items():
+        for c in contents:
+            if _checkin_matches_goal(c, goal) or not any(_checkin_matches_goal(c, g) for g in goals):
+                days.add(day)
+                break
+    return days
+
+
+def _goal_days_from_log(member_log: dict, goal: str, all_goals=None) -> int:
+    return len(_goal_checked_days(member_log, goal, all_goals))
 
 
 def build_summary_text(cycle_id=None) -> str:
@@ -518,9 +610,10 @@ def build_summary_text(cycle_id=None) -> str:
     else:
         day, total = 0, get_cycle_total(cycle_id)
 
-    goals = get_goals(cycle_id)
-    log = get_checkin_log(cycle_id)
-    stats = get_checkin_stats(cycle_id)
+    # 讀不到就丟 SheetsUnavailable，不要產生一份沒有任何成員的空總結
+    goals = get_goals(cycle_id, strict=True)
+    log = get_checkin_log(cycle_id, strict=True)
+    stats = get_checkin_stats(cycle_id, strict=True)
     completed = get_completed_goals(cycle_id)
     all_members = sorted(set(list(goals.keys()) + list(stats.keys())))
 
@@ -535,7 +628,7 @@ def build_summary_text(cycle_id=None) -> str:
                 if is_goal_completed(member, g, completed):
                     lines.append(f"  ✅ {kw}｜已完成")
                 else:
-                    cnt = _goal_days_from_log(member_log, g)
+                    cnt = _goal_days_from_log(member_log, g, member_goals)
                     bar = "🟩" * cnt + "⬜" * max(0, total - cnt)
                     emoji = "🏆" if cnt >= total * 0.8 else ("✅" if cnt >= total * 0.5 else "⚠️")
                     lines.append(f"  {emoji} {kw}｜{bar} {cnt}/{total}")
@@ -558,14 +651,19 @@ def log_chat_message(member, message) -> None:
     try:
         token = _get_token()
         now_str = _now().strftime("%Y-%m-%d %H:%M")
-        _sheets_append(token, "聊天記錄!A:C", [[now_str, member, message]])
+        _sheets_append(token, "聊天記錄!A:C", [[now_str, safe_cell(member), safe_cell(message)]])
     except Exception as _exc:
         import logging; logging.getLogger(__name__).warning("Silent error: %s", _exc)
 
 
-def get_today_chat_logs() -> list:
-    """Returns today's chat logs as [(member, message), ...]"""
+def get_today_chat_logs(strict: bool = False) -> list:
+    """Returns today's chat logs as [(member, message), ...]
+
+    strict=True：讀不到時丟 SheetsUnavailable，不把「讀取失敗」當成「今天沒對話」。
+    """
     if not GOAL_SHEET_ID:
+        if strict:
+            raise SheetsUnavailable("GOAL_SHEET_ID not set")
         return []
     try:
         token = _get_token()
@@ -576,7 +674,8 @@ def get_today_chat_logs() -> list:
             if len(row) >= 3 and row[0].startswith(today):
                 result.append((row[1], row[2]))
         return result[-200:]  # cap at 200 messages
-    except Exception:
+    except Exception as exc:
+        _read_failed("get_today_chat_logs", exc, strict)
         return []
 
 
@@ -589,9 +688,9 @@ def add_memory(date_str, content) -> bool:
         rows = _sheets_get(token, "記憶!A:B")
         for i, row in enumerate(rows[1:], 2):
             if len(row) >= 1 and row[0] == date_str:
-                _sheets_update(token, f"記憶!B{i}", [[content]])
+                _sheets_update(token, f"記憶!B{i}", [[safe_cell(content)]])
                 return True
-        _sheets_append(token, "記憶!A:B", [[date_str, content]])
+        _sheets_append(token, "記憶!A:B", [[date_str, safe_cell(content)]])
         return True
     except Exception:
         return False
@@ -622,9 +721,9 @@ def add_personal_memory(member, content) -> bool:
         rows = _sheets_get(token, "個人記憶!A:C")
         for i, row in enumerate(rows[1:], 2):
             if len(row) >= 2 and row[0] == date_str and row[1] == member:
-                _sheets_update(token, f"個人記憶!C{i}", [[content]])
+                _sheets_update(token, f"個人記憶!C{i}", [[safe_cell(content)]])
                 return True
-        _sheets_append(token, "個人記憶!A:C", [[date_str, member, content]])
+        _sheets_append(token, "個人記憶!A:C", [[date_str, safe_cell(member), safe_cell(content)]])
         return True
     except Exception:
         return False
@@ -652,7 +751,7 @@ def add_todo(member: str, date_str: str, content: str, created_by: str) -> bool:
     try:
         token = _get_token()
         now_str = _now().strftime("%Y-%m-%d %H:%M")
-        _sheets_append(token, "待辦!A:F", [[now_str, date_str, member, content, "待辦", created_by]])
+        _sheets_append(token, "待辦!A:F", [[now_str, date_str, safe_cell(member), safe_cell(content), "待辦", safe_cell(created_by)]])
         return True
     except Exception:
         return False
@@ -812,7 +911,7 @@ def add_quiz_score(nickname: str) -> int:
                 new_score = int(row[2]) + 1 if len(row) >= 3 else 1
                 _sheets_update(token, f"積分!C{i}", [[new_score]])
                 return new_score
-        _sheets_append(token, "積分!A:C", [[week, nickname, 1]])
+        _sheets_append(token, "積分!A:C", [[week, safe_cell(nickname), 1]])
         return 1
     except Exception:
         return 0
@@ -915,7 +1014,7 @@ def complete_goal(member: str, goal: str, cycle_id: str | None = None) -> bool:
     try:
         token = _get_token()
         now_str = _now().strftime("%Y-%m-%d %H:%M")
-        _sheets_append(token, "完成!A:D", [[cycle_id, member, goal, now_str]])
+        _sheets_append(token, "完成!A:D", [[cycle_id, safe_cell(member), safe_cell(goal), now_str]])
         return True
     except Exception:
         return False

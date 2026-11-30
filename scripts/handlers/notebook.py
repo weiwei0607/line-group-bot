@@ -6,6 +6,7 @@ import os
 import re
 import requests
 from datetime import datetime, timezone, timedelta
+from shared.sheets_safe import safe_cell
 
 TW_TZ = timezone(timedelta(hours=8))
 _SHEET_ID = os.environ.get("GOAL_SHEET_ID", "").strip()
@@ -107,7 +108,8 @@ def _append_row(row):
 
 
 def add_note(member: str, title: str, content: str, tags: str = "") -> bool:
-    return _append_row([_today(), _now(), member, title, content, tags])
+    # 使用者原文：不能被 Sheets 當成公式，純數字（電話）也不能被轉成數值掉前導 0
+    return _append_row([_today(), _now(), safe_cell(member), safe_cell(title), safe_cell(content), safe_cell(tags)])
 
 
 def list_notes(limit: int = 10) -> list[dict]:

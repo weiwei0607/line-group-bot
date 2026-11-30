@@ -6,6 +6,7 @@ import os
 import re
 import requests
 from datetime import datetime, timezone, timedelta
+from shared.sheets_safe import safe_cell
 
 TW_TZ = timezone(timedelta(hours=8))
 _SHEET_ID = os.environ.get("GOAL_SHEET_ID", "").strip()
@@ -105,9 +106,22 @@ def _append_row(row):
         return False
 
 
+# 網址到空白或全形標點為止：「https://…/a，這個好看」的「，」之後不算網址。
+# 不能只收 ASCII：維基、蝦皮、Google 地圖的網址路徑和參數裡常有中文，截掉就變壞連結。
+_URL_RE = re.compile(
+    r'https?://[^\s<>"{}|\\^`\[\]，。！？；：、（）「」『』【】《》〈〉“”‘’…～\u3000]+'
+)
+
+
 def extract_urls(text: str) -> list[str]:
-    pattern = r'https?://[^\s\u3000<>"{}|\\^`\[\]]+'
-    found = re.findall(pattern, text)
+    found = []
+    for url in _URL_RE.findall(text):
+        url = url.rstrip(".,;:!?'")
+        # 「(https://…)」這種包在括號裡的，結尾多出來的 ) 不是網址的一部分
+        while url.endswith(")") and url.count(")") > url.count("("):
+            url = url[:-1].rstrip(".,;:!?'")
+        if re.match(r"https?://[^/?#]", url):
+            found.append(url)
     return list(dict.fromkeys(found))
 
 
@@ -212,7 +226,8 @@ def fetch_title(url: str, timeout: int = 8) -> tuple[str, str]:
 def save_link(member: str, url: str, title: str = "", snippet: str = "") -> bool:
     if not title:
         title, snippet = fetch_title(url)
-    return _append_row([_today(), _now(), member, title, url, snippet])
+    # 標題和摘要是從外部網頁抓來的，成員暱稱是使用者自訂的，都不能被 Sheets 當成公式
+    return _append_row([_today(), _now(), safe_cell(member), safe_cell(title), url, safe_cell(snippet)])
 
 
 def list_links(limit: int = 10) -> list[dict]:
@@ -256,9 +271,39 @@ def search_links(keyword: str) -> list[dict]:
 
 # ── webhook handlers ─────────────────────────────
 
-def handle_link_command(reply_token: str, text: str, member: str, reply_fn) -> bool:
+# commands.py 裡「開頭比對」的指令。這些訊息帶網址時要留給後面的指令處理，不能被自動存連結搶走。
+# commands.py 新增可帶網址參數的開頭指令時，這裡要一起加。
+# 指令字多半也是一般用詞（「寶可夢新片預告 https://…」「打卡點在這 https://…」），
+# 所以後面要接空白或冒號才算指令，否則當成一般訊息照舊存連結。
+_COMMAND_PREFIX_RE = re.compile(
+    r"^(?:!(?:設|查|測試|groupid)"
+    r"|(?:記事|筆記|找記事|搜尋記事|記事搜尋|刪除記事|連結庫|找連結|搜尋連結"
+    r"|設目標|打卡|完成待辦|幫我想目標|提醒我|摘要|寶可夢|BMI|消耗熱量|配對星座)(?=\s|[:：]|$)"
+    # 這幾個在 commands.py 一定要接空白才成立
+    r"|(?:完成|提醒|翻|QR|找影片|改寫|投票|答)\s"
+    # 不空格的慣用寫法：「摘要https://…」「提醒我明天…」「提醒我12/5…」「提醒我晚上九點…」
+    r"|摘要(?=https?://)"
+    r"|提醒我(?=今天|明天|後天|明日|\d{1,2}[/月]\d|今晚|晚上|早上|上午|下午|中午|凌晨|傍晚))",
+    re.IGNORECASE,
+)
+
+
+def _mentions_bot(text: str) -> bool:
+    """跟 commands.py 判斷「被點名」用同一組字，但先拿掉網址（網址裡剛好有 bot 不算）。"""
+    rest = _URL_RE.sub(" ", text)
+    names = ["小棉襖", "機器人"]
+    try:
+        from config import BOT_NAME, BOT_DISPLAY_NAME
+        names += [BOT_NAME, BOT_DISPLAY_NAME]
+    except Exception:
+        pass
+    return any(n and n in rest for n in names) or "bot" in rest.lower()
+
+
+def handle_link_command(reply_token: str, text: str, member: str, reply_fn, addressed: bool = False) -> bool:
+    """addressed：呼叫端已知這則訊息是對 bot 說的（開頭 @bot 已被去掉，或引用了 bot 的訊息）。"""
     urls = extract_urls(text)
-    if urls and not text.startswith(("記事", "筆記", "找記事", "刪除記事", "連結庫", "找連結")):
+    if urls and not addressed and not _COMMAND_PREFIX_RE.match(text) and not _mentions_bot(text):
         saved = []
         for url in urls:
             if save_link(member or "朋友", url):

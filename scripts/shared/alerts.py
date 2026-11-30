@@ -23,4 +23,5 @@ def send_telegram_alert(msg: str, prefix: str = "🚨 Bot Alert") -> None:
             timeout=10,
         )
     except Exception as exc:
-        logger.warning("send_telegram_alert: %s", exc)
+        # URL 內含 bot token，例外字串會把它帶出來，只記類別名稱
+        logger.warning("send_telegram_alert failed: %s", type(exc).__name__)

@@ -27,9 +27,10 @@ def retry(
                     last_exc = exc
                     if attempt < max_retries - 1:
                         sleep_time = backoff ** attempt
+                        # 例外字串可能帶完整 URL（含金鑰／token），只記類別名稱
                         logger.warning(
                             "retry %s: attempt %s/%s, sleeping %.1fs — %s",
-                            fn.__name__, attempt + 1, max_retries, sleep_time, exc,
+                            fn.__name__, attempt + 1, max_retries, sleep_time, type(exc).__name__,
                         )
                         time.sleep(sleep_time)
             raise last_exc
@@ -76,7 +77,7 @@ def retry_http(
                         sleep_time = backoff ** attempt
                         logger.warning(
                             "retry_http %s: attempt %s/%s, sleeping %.1fs — %s",
-                            fn.__name__, attempt + 1, max_retries, sleep_time, exc,
+                            fn.__name__, attempt + 1, max_retries, sleep_time, type(exc).__name__,
                         )
                         time.sleep(sleep_time)
             if last_exc:

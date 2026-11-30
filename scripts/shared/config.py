@@ -16,7 +16,8 @@ def _validate_required(keys):
 
 def env(key: str, default: str = "", required: bool = False) -> str:
     """Load an environment variable."""
-    value = os.environ.get(key, default)
+    # 變數存在但是空字串（例如 Render 上貼了 `KEY=`）也當成沒設，走預設值
+    value = os.environ.get(key) or default
     if required and not value:
         _validate_required([key])
     return value
@@ -24,8 +25,11 @@ def env(key: str, default: str = "", required: bool = False) -> str:
 
 def env_int(key: str, default: int = 0) -> int:
     """Load an integer environment variable."""
+    raw = (os.environ.get(key) or "").strip()
+    if not raw:
+        return default
     try:
-        return int(os.environ.get(key, str(default)))
+        return int(raw)
     except ValueError:
         return default
 

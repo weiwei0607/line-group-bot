@@ -4,6 +4,7 @@
 """
 
 import os
+import sys
 from datetime import datetime, timedelta
 from goal_tracker import TW_TZ, _now
 from weather import _get_om_forecast, _OM_WMO
@@ -77,7 +78,9 @@ def main():
         parts.append("好夢 💤")
         msg = "\n".join(parts)
 
-    send_line_message(msg)
+    if send_line_message(msg) is False:
+        print("Evening greeting: LINE push failed")
+        sys.exit(1)
     print(f"Evening greeting sent at {_now().strftime('%H:%M')}")
 
 

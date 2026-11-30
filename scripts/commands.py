@@ -30,7 +30,7 @@ from weather import (
     handle_countdown, handle_translate, translate_text, get_exchange_rate,
     _remember, _async_push,
 )
-from dispatch import try_dispatch
+from dispatch import try_dispatch, _DATE as _DISPATCH_DATE
 from handlers.goals import (
     handle_set_goals, handle_checkin, handle_view_goals,
     handle_cycle_progress, handle_today_checkins, handle_last_cycle,
@@ -253,6 +253,92 @@ def run_regex_commands(text: str):
     return None
 
 
+def run_text_commands(text: str):
+    """整句完全等於 _TEXT_DISPATCH 的 key 才算命中，回回覆文字；沒命中回 None。
+    這張表先前只有定義、沒人查，查目標／進度／今日打卡／上週期／待辦／配額 全部沒回應。"""
+    handler = _TEXT_DISPATCH.get(text)
+    if handler is None:
+        return None
+    try:
+        return handler()
+    except Exception as exc:
+        _logging.warning("text command %s failed: %s", text, type(exc).__name__)
+        return "查詢出了點狀況，晚點再試一次 🙏"
+
+
+# 「前綴＋自由內容」的指令。內容裡出現 貓貓／笑話／距離… 不代表在叫那些功能，
+# 所以這些訊息不交給 try_dispatch 的關鍵字表（不管那邊的 pattern 有沒有加錨點）。
+_PREFIX_CMD_RE = re.compile(
+    r'^(?:打卡|設目標|幫我想目標|提醒(?:我|\s)|完成待辦|完成\s'
+    r'|(?:記事|筆記|找記事|搜尋記事|記事搜尋|刪除記事|找連結|搜尋連結)\s'
+    r'|摘要|翻\s|改寫\s|找影片\s|投票\s)'
+)
+
+# 沒有分隔符號，而且「設目標」後面只有語助詞／標點、是在問怎麼用、或在抱怨：
+# 是在聊設目標這件事，不是在設目標（「設目標了嗎」會把目標覆蓋成「了嗎」）。
+# 其餘照舊當目標（「設目標過年前瘦三公斤」「設目標每天運動30分鐘可以嗎」）。
+_GOAL_CHAT_RE = re.compile(
+    r'^設目標(?![：:\s])(?:'
+    r'[了沒嗎過吧呢啊喔哦耶啦嘛呀有好完\s?？!！。.~～，,]+'
+    r'|(?:要|該|應該|到底|是)?(?:怎麼|怎樣|如何).*'
+    r'|的(?:格式|指令|方法|方式|用法).*'
+    r'|(?:好|很|超|真|太|有點)?(?:難|煩|麻煩|累)[了喔啊耶啦呀哦吧\s!！。~～]*'
+    r')$', re.DOTALL)
+_GOAL_USAGE = "格式：設目標：目標1 / 目標2 / 目標3"
+
+# 「叫我＋常見動作／時間」是在講話，不是改暱稱（暱稱是目標／打卡的 key，改錯會對不上）
+_NICK_DENY_RE = re.compile(
+    r'^(?:起床|起來|一下|一聲|吃飯|吃藥|回家|回來|回去|幫忙|過去|過來|出來|進來|下來|上來|下樓|上樓|出門'
+    r'|去|的|們|幹嘛|幹麻|做什麼|怎麼|什麼|等|別|不要|不用'
+    r'|明天|今天|後天|早上|中午|下午|晚上|晚點|待會'
+    r'|來(?:的|了|幫|吃|看|接|拿|一下))'
+    r'|(?:嗎|吧|呢)[?？!！]*$'
+)
+_NICK_USAGE = "改暱稱請輸入「叫我 暱稱」，暱稱中間不要有空格\n例：叫我 小明"
+
+
+def _parse_nickname(text: str):
+    """「叫我 xxx」→ ("set", 暱稱)／("usage", None)；不是在改暱稱回 None（繼續往下比對）。
+    有沒有空格都收，但只收一個短名字：沒空格的中文最多 4 個字，
+    再長多半是句子（「叫我老公下班來接我」）。"""
+    m = re.match(r'^叫我(\s*)(\S.*)$', text, re.DOTALL)
+    if not m:
+        return None
+    spaced, name = bool(m.group(1)), m.group(2).strip()
+    if _NICK_DENY_RE.search(name):
+        return None
+    if re.search(r'\s', name):
+        return ("usage", None)
+    if len(name) <= (12 if spaced or name.isascii() else 4):
+        return ("set", name)
+    return None
+
+
+# 倒數分支用的日期樣式：跟 dispatch.py 的倒數指令同一個
+_COUNTDOWN_DATE_RE = re.compile(_DISPATCH_DATE)
+
+# 「[日期]…嗎」要再帶到跟天氣有關的字才算問天氣（「明天有空嗎」不是）
+_WEATHER_HINT_RE = re.compile(r'冷|熱|涼|暖|雨|晴|陰|風|雪|傘|外套|穿|曬|太陽|濕|悶')
+
+_BMI_USAGE = "請傳「BMI 身高 體重」\n例：BMI 165 55"
+
+
+def _dispatch_keyword_leads(text: str) -> bool:
+    """try_dispatch 會命中的那個關鍵字是不是在句首。
+    用在「@小棉襖 一長句話」：關鍵字夾在句子中間就是聊天，不是指令。
+    讀不到 dispatch 的表就回 True（照舊交給 try_dispatch 決定）。"""
+    try:
+        import dispatch as _dispatch
+        for name in ("_SIMPLE_HANDLERS", "_DAILY_HANDLERS", "_IMAGE_HANDLERS"):
+            for pattern, _handler in getattr(_dispatch, name):
+                m = pattern.search(text)
+                if m:
+                    return m.start() == 0
+    except Exception:
+        pass
+    return True
+
+
 def _push_messages(messages: list):
     """Push messages to the default group."""
     gid = os.environ.get("LINE_GROUP_ID", "")
@@ -326,8 +412,22 @@ def handle_message(event):
         reply(reply_token, "⏳ 你發太快了，請稍後再試 👋")
         return
 
+    # ── 整句完全相符的指令（查目標／進度／待辦／配額…）：比關鍵字表、比「打卡」前綴都優先 ──
+    #    例外：正在等翻譯內容（剛打過「翻 日文」）時，「進度」「目標」是要翻的字，留給最後的待翻譯分支。
+    translate_pending = text in _TEXT_DISPATCH and bool(user_id) and translate_get(user_id) is not None
+    exact_reply = None if translate_pending else run_text_commands(text)
+    if exact_reply is not None:
+        reply(reply_token, exact_reply)
+        return
+
     # ── Fast-path: simple stateless dispatch ──
-    disp_text, disp_img = try_dispatch(text)
+    # 前綴指令（打卡 xxx、提醒我 xxx…）留給下面的 elif；
+    # 點名小棉襖的長句、關鍵字又不在句首，是聊天不是指令。
+    addressed_chat = addressed and len(text) > 8
+    if _PREFIX_CMD_RE.match(text) or (addressed_chat and not _dispatch_keyword_leads(text)):
+        disp_text, disp_img = None, None
+    else:
+        disp_text, disp_img = try_dispatch(text)
     if disp_text is not None:
         if disp_img:
             from line_push import reply_image_with_text
@@ -353,7 +453,7 @@ def handle_message(event):
     # ── 記事本 & 連結庫 ──
     if handle_notebook_command(reply_token, text, member_label, reply):
         return
-    if handle_link_command(reply_token, text, member_label, reply):
+    if handle_link_command(reply_token, text, member_label, reply, addressed=addressed):
         return
 
     # ── 指令清單 ──
@@ -518,13 +618,18 @@ def handle_message(event):
             reply_text = "這週還沒有聊天記錄"
 
     # ── 暱稱登記 ──
-    elif nick_match := re.match(r'^叫我\s*(.+)$', text):
-        nickname = nick_match.group(1).strip()
-        ok = set_nickname(user_id, nickname)
-        reply_text = f"好的！之後叫你「{nickname}」了 👋" if ok else "登記失敗，等一下再試 😢"
+    elif nick_cmd := _parse_nickname(text):
+        if nick_cmd[0] == "usage":
+            reply_text = _NICK_USAGE
+        else:
+            nickname = nick_cmd[1]
+            ok = set_nickname(user_id, nickname)
+            reply_text = f"好的！之後叫你「{nickname}」了 👋" if ok else "登記失敗，等一下再試 😢"
 
     # ── 星座綁定 ──
-    elif m := re.match(r'^我是\s*(.{2,3}座?)$', text):
+    # 「我是學生」不是在綁星座：要嘛是認得的星座，要嘛以「座」結尾才進來
+    elif (m := re.match(r'^我是\s*(.{2,3}座?)$', text)) and (
+            m.group(1).endswith("座") or m.group(1).strip() in _ZODIAC):
         sign_input = m.group(1).strip().rstrip("座")
         matched = next((k for k in _ZODIAC if k.rstrip("座") == sign_input or k == sign_input + "座" or k == sign_input), None)
         if matched and user_id:
@@ -538,10 +643,34 @@ def handle_message(event):
     # 原本硬性要求冒號，打「設目標 讀英文」bot 會完全不回應，看起來像壞掉。
     # 現在冒號、空格、或直接接內容都吃，格式不對也會回提示而不是沉默。
     elif re.match(r'^設目標', text):
-        reply_text = handle_set_goals(member_label, text)
+        if _GOAL_CHAT_RE.match(text):
+            reply_text = _GOAL_USAGE
+        else:
+            reply_text = handle_set_goals(member_label, text)
+
+    # ── 十日目標：我的打卡（「打卡記錄」要排在「打卡」前綴之前，否則會被記成一筆打卡）──
+    elif text in ("我的打卡", "打卡記錄", "我打了幾天"):
+        cycle_id, day, total = get_cycle_info()
+        stats = get_checkin_stats(cycle_id)
+        checked = sorted(stats.get(member_label, []))
+        streak = get_streak(member_label)
+        if not checked:
+            reply_text = "你這週期還沒打卡喔！快去打卡 💪\n指令：打卡 今天做了XXX"
+        else:
+            bar = "".join("🟩" if d in set(checked) else "⬜" for d in range(1, total + 1))
+            days_str = "、".join(f"第{d}天" for d in checked)
+            streak_line = f"🔥 目前連續 {streak} 天" if streak >= 2 else ""
+            lines = [
+                f"📋 {member_label} 的打卡記錄",
+                f"{bar}  {len(checked)}/{total} 天",
+                days_str,
+            ]
+            if streak_line:
+                lines.append(streak_line)
+            reply_text = "\n".join(lines)
 
     # ── 十日目標：打卡 ──
-    elif text.startswith("打卡"):
+    elif text.startswith("打卡") and text != "打卡進度":  # 「打卡進度」只會在等翻譯內容時走到這裡
         try:
             cycle_id, _, _ = get_cycle_info()
             goals_dict = get_goals(cycle_id)
@@ -556,9 +685,14 @@ def handle_message(event):
     elif text.startswith("完成 "):
         goal_input = text[3:].strip()
         cycle_id, _, _ = get_cycle_info()
-        goals_dict = get_goals(cycle_id)
-        user_goals = goals_dict.get(member_label, [])
-        if not user_goals:
+        from goal_tracker import SheetsUnavailable
+        try:
+            user_goals = get_goals(cycle_id, strict=True).get(member_label, [])
+        except SheetsUnavailable:
+            user_goals = None
+        if user_goals is None:
+            reply_text = "⚠️ 現在讀不到試算表，不是你沒設目標。請稍後再試一次。"
+        elif not user_goals:
             reply_text = "你這週期還沒設目標，先輸入：設目標：目標1 / 目標2"
         else:
             matched = None
@@ -584,26 +718,6 @@ def handle_message(event):
     elif re.match(r'^幫我想目標', text):
         reply_text = handle_suggest_goals(member_label, text)
 
-    elif text in ("我的打卡", "打卡記錄", "我打了幾天"):
-        cycle_id, day, total = get_cycle_info()
-        stats = get_checkin_stats(cycle_id)
-        checked = sorted(stats.get(member_label, []))
-        streak = get_streak(member_label)
-        if not checked:
-            reply_text = "你這週期還沒打卡喔！快去打卡 💪\n指令：打卡 今天做了XXX"
-        else:
-            bar = "".join("🟩" if d in set(checked) else "⬜" for d in range(1, total + 1))
-            days_str = "、".join(f"第{d}天" for d in checked)
-            streak_line = f"🔥 目前連續 {streak} 天" if streak >= 2 else ""
-            lines = [
-                f"📋 {member_label} 的打卡記錄",
-                f"{bar}  {len(checked)}/{total} 天",
-                days_str,
-            ]
-            if streak_line:
-                lines.append(streak_line)
-            reply_text = "\n".join(lines)
-
     # ── 趣味功能（fallback for partial matches not caught by dispatch）──
     # ── 待辦 ──
     elif re.match(r'^提醒(我|\s)', text):
@@ -613,7 +727,34 @@ def handle_message(event):
     elif re.match(r'^完成待辦', text):
         reply_text = handle_complete_todo(member_label, text) or "格式：完成待辦 [事項名稱]"
 
-    elif re.search(r'倒數|還有幾天|距離', text):
+    # ── 以下五個是「前綴＋自由內容」：要排在倒數／匯率／天氣／加班好累這些關鍵字分支之前，
+    #    否則「摘要 …距離約300公里…」「改寫 我今天加班好累」會被關鍵字搶走 ──
+    # ── 翻譯 ──
+    elif re.match(r'^翻\s', text):
+        reply_text = handle_translate(user_id, text)
+
+    # ── 摘要 ──
+    elif m := re.match(r'^摘要\s*(.+)$', text, re.DOTALL):
+        reply_text = fetch_tldr(m.group(1).strip())
+
+    # ── YouTube 搜尋 ──
+    elif m := re.match(r'^找影片\s+(.+)$', text):
+        _async_push(reply_token, "🎬 搜尋影片中...", fetch_youtube, m.group(1).strip())
+        return
+
+    # ── 改寫文案 ──
+    elif m := re.match(r'^改寫\s+(.+)$', text, re.DOTALL):
+        _async_push(reply_token, "✍️ 改寫中，請稍候...", rewrite_text, m.group(1).strip())
+        return
+
+    # ── 投票 ──
+    elif (vote_result := handle_vote(text, group_id, member_label)) is not None:
+        reply_text = vote_result
+
+    # 「倒數」開頭，或「距離／還有幾天」加上日期才算倒數；
+    # 「距離上次回家已經三個月了」「年假還有幾天」是聊天。
+    elif text.startswith("倒數") or (
+            re.search(r'還有幾天|距離', text) and _COUNTDOWN_DATE_RE.search(text)):
         reply_text = handle_countdown(text)
 
     # ── 實用功能 ──
@@ -623,13 +764,10 @@ def handle_message(event):
     # ── 天氣 ──
     elif (
         any(k in text for k in ("天氣", "下雨", "會下雨", "帶傘", "氣溫", "溫度", "適合出門", "出門嗎"))
-        or (_parse_date_offset(text) and ("嗎" in text or "?" in text or "？" in text))
+        or (_parse_date_offset(text) and ("嗎" in text or "?" in text or "？" in text)
+            and _WEATHER_HINT_RE.search(text))
     ):
         reply_text = get_weather_v2(text)
-
-    # ── 翻譯 ──
-    elif re.match(r'^翻\s', text):
-        reply_text = handle_translate(user_id, text)
 
     # ── 找歌 ──
 
@@ -661,10 +799,6 @@ def handle_message(event):
         reply_image_url = meme_url
 
     # ── 諾里斯 ──
-
-    # ── 摘要 ──
-    elif m := re.match(r'^摘要\s*(.+)$', text, re.DOTALL):
-        reply_text = fetch_tldr(m.group(1).strip())
 
     # ── 國家資訊 ──
 
@@ -718,11 +852,14 @@ def handle_message(event):
     # ── BMI ──
     elif m := re.match(r'^BMI\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)$', text, re.IGNORECASE):
         h, w = float(m.group(1)), float(m.group(2))
-        r2 = calc_bmi(h, w)
-        reply_text = f"⚖️ BMI 計算\n身高 {h}cm / 體重 {w}kg\n\nBMI：{r2['bmi']}\n{r2['category']}"
+        if h <= 0 or w <= 0:  # 身高 0 會除以零
+            reply_text = _BMI_USAGE
+        else:
+            r2 = calc_bmi(h, w)
+            reply_text = f"⚖️ BMI 計算\n身高 {h}cm / 體重 {w}kg\n\nBMI：{r2['bmi']}\n{r2['category']}"
 
     elif re.match(r'^BMI$', text, re.IGNORECASE):
-        reply_text = "請傳「BMI 身高 體重」\n例：BMI 165 55"
+        reply_text = _BMI_USAGE
 
     # ── 熱量 ──
 
@@ -749,16 +886,6 @@ def handle_message(event):
 
     # ── 縮網址 ──
 
-    # ── YouTube 搜尋 ──
-    elif m := re.match(r'^找影片\s+(.+)$', text):
-        _async_push(reply_token, "🎬 搜尋影片中...", fetch_youtube, m.group(1).strip())
-        return
-
-    # ── 改寫文案 ──
-    elif m := re.match(r'^改寫\s+(.+)$', text, re.DOTALL):
-        _async_push(reply_token, "✍️ 改寫中，請稍候...", rewrite_text, m.group(1).strip())
-        return
-
     # ── 星座配對 ──
     elif m := re.match(r'^配對星座\s+(\S+)\s+(\S+)$', text):
         s1, s2 = m.group(1).strip(), m.group(2).strip()
@@ -767,10 +894,6 @@ def handle_message(event):
 
 
     # ── 新聞 ──
-
-    elif (vote_result := handle_vote(text, group_id, member_label)) is not None:
-        reply_text = vote_result
-
 
     # ── 隨機挑戰 ──
     elif re.search(r'隨機挑戰|幫我想挑戰|給我挑戰', text):
@@ -858,9 +981,10 @@ def handle_audio(event):
         try:
             import base64
             audio_b64 = base64.b64encode(audio_bytes).decode("utf-8")
+            # 金鑰放 header，不放 URL：requests 的錯誤訊息會帶完整 URL
             url = (
                 "https://generativelanguage.googleapis.com/v1beta/"
-                f"models/gemini-2.5-flash:generateContent?key={gemini_key}"
+                "models/gemini-2.5-flash:generateContent"
             )
             payload = {
                 "contents": [{
@@ -870,7 +994,7 @@ def handle_audio(event):
                     ]
                 }]
             }
-            resp = requests.post(url, json=payload, timeout=30)
+            resp = requests.post(url, json=payload, headers={"x-goog-api-key": gemini_key}, timeout=30)
             resp.raise_for_status()
             data = resp.json()
             candidates = data.get("candidates", [])
@@ -878,7 +1002,9 @@ def handle_audio(event):
                 parts = candidates[0].get("content", {}).get("parts", [])
                 transcript = "".join(p.get("text", "") for p in parts).strip()
         except Exception as e:
-            print(f"[STT] Gemini error: {e}")
+            # 不印例外字串（可能含 URL／金鑰），只記類別與狀態碼
+            status = getattr(getattr(e, "response", None), "status_code", None)
+            _logging.warning("[STT] Gemini error: %s status=%s", type(e).__name__, status)
 
     if transcript:
         reply(reply_token, f"🎙️ 語音轉文字：\n{transcript}")

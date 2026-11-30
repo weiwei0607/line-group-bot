@@ -119,9 +119,20 @@ def _after_request(response):
         response.status_code, duration_ms,
         extra=extra,
     )
-    endpoint = f"{request.method} {request.path}"
+    # 用路由規則當 key（/tts/<filename> 不會把檔名記進去）；沒對到路由的一律歸同一桶，
+    # 不然掃描器每打一個新路徑就多一個永遠不清的 key。
+    rule = request.url_rule.rule if request.url_rule else None
+    endpoint = f"{request.method} {rule}" if rule else "unmatched"
     _METRICS.record(endpoint, duration_ms)
     return response
+
+def _secret_eq(given: str, expected: str) -> bool:
+    """固定時間比對密鑰。先轉 bytes：compare_digest 遇到非 ASCII 的 str 會丟 TypeError。"""
+    import hmac
+    if not given or not expected:
+        return False
+    return hmac.compare_digest(given.encode("utf-8"), expected.encode("utf-8"))
+
 
 def _verify_line_signature(body: str, signature: str) -> bool:
     import hmac, hashlib, base64
@@ -131,16 +142,74 @@ def _verify_line_signature(body: str, signature: str) -> bool:
     expected = base64.b64encode(
         hmac.new(secret.encode(), body.encode(), hashlib.sha256).digest()
     ).decode()
-    return hmac.compare_digest(signature, expected)
+    return _secret_eq(signature, expected)
 
 
-def _dispatch_callback(body: str, signature: str):
+# LINE 重送同一事件時 body 會變（deliveryContext.isRedelivery），所以去重要看每個事件的
+# webhookEventId，不能用整包 body 的 hash。
+_DEDUP_TTL_SECONDS = 6 * 3600
+_dedup_lock = threading.Lock()
+
+
+def _event_dedup_key(ev) -> str:
+    import hashlib
+    eid = ev.get("webhookEventId") if isinstance(ev, dict) else None
+    if eid:
+        return f"webhook_event:{eid}"
+    # 沒帶 ID 時退回用事件內容（去掉重送時會變的 deliveryContext）
+    if isinstance(ev, dict):
+        ev = {k: v for k, v in ev.items() if k != "deliveryContext"}
+    raw = json.dumps(ev, sort_keys=True, ensure_ascii=False, default=str)
+    return f"webhook_event:h{hashlib.sha256(raw.encode()).hexdigest()[:32]}"
+
+
+def _claim_event(key: str) -> bool:
+    """第一次看到這個事件回 True，看過了回 False。
+
+    state.kv_get → kv_set 中間有空窗，兩個同時進來的相同請求會都通過，
+    所以用行程內的鎖包起來（gunicorn 固定 --workers 1，同一個 process 內就夠）。
+    """
+    from state import kv_get, kv_set
+    with _dedup_lock:
+        if kv_get(key):
+            return False
+        kv_set(key, True, ttl_seconds=_DEDUP_TTL_SECONDS)
+        return True
+
+
+def _find_event_handler(event):
+    """跟 SDK WebhookHandler.handle 一樣的查表順序（key 的格式也是 SDK 的）。"""
+    func = None
+    if isinstance(event, MessageEvent):
+        func = handler._handlers.get(f"{type(event).__name__}_{type(event.message).__name__}")
+    if func is None:
+        func = handler._handlers.get(type(event).__name__)
+    return func
+
+
+def _dispatch_callback(body: str, signature: str, skip_idx=()):
+    """逐一分派事件。skip_idx 是 body 裡已經處理過（重送）的事件位置。
+
+    不用 handler.handle()：它的迴圈沒有 per-event try，一個事件丟例外，
+    同一包後面的事件就全部被丟掉，而 /callback 早就回 200，LINE 不會再送。
+    """
+    import traceback
     try:
-        handler.handle(body, signature)
+        events = handler.parser.parse(body, signature)
     except Exception as exc:
-        import traceback
         logging.error("Callback processing error: %s", exc)
         send_telegram_alert(f"webhook處理失敗：{type(exc).__name__}: {str(exc)[:200]}\n{traceback.format_exc()[-300:]}")
+        return
+    for i, event in enumerate(events):
+        if i in skip_idx:
+            continue
+        try:
+            func = _find_event_handler(event)
+            if func is not None:
+                func(event)
+        except Exception as exc:
+            logging.error("Callback processing error: %s", exc)
+            send_telegram_alert(f"webhook處理失敗：{type(exc).__name__}: {str(exc)[:200]}\n{traceback.format_exc()[-300:]}")
 
 
 @app.route("/callback", methods=["POST"])
@@ -151,16 +220,19 @@ def callback():
     if not _verify_line_signature(body, signature):
         return "Invalid signature", 400
 
-    # Deduplication
-    import hashlib
-    from state import kv_get, kv_set
-    dedup_key = f"webhook:{hashlib.sha256(body.encode()).hexdigest()[:32]}"
-    if kv_get(dedup_key):
-        return "OK", 200
-    kv_set(dedup_key, True, ttl_seconds=60)
+    # Deduplication（逐事件）
+    skip_idx = set()
+    try:
+        events = json.loads(body).get("events")
+    except (ValueError, AttributeError):
+        events = None  # 解析不了就交給背景處理去報錯
+    if isinstance(events, list):
+        skip_idx = {i for i, ev in enumerate(events) if not _claim_event(_event_dedup_key(ev))}
+        if len(skip_idx) == len(events):
+            return "OK", 200
 
     # Return 200 immediately, process in background
-    threading.Thread(target=_dispatch_callback, args=(body, signature), daemon=True).start()
+    threading.Thread(target=_dispatch_callback, args=(body, signature, skip_idx), daemon=True).start()
     return "OK"
 
 @app.route("/ping", methods=["GET", "HEAD"])
@@ -226,10 +298,13 @@ def version():
 
 @app.route("/daily_push", methods=["POST"])
 def daily_push():
-    """早安推播，由 GitHub Actions 每天 07:50 呼叫"""
+    """手動觸發早安推播（要帶 CRON_SECRET）。
+
+    注意：目前沒有任何 workflow 或排程會呼叫這個端點，路徑是底線的 /daily_push。
+    """
     cron_secret = os.environ.get("CRON_SECRET", "")
     token = request.headers.get("Authorization", "").replace("Bearer ", "").strip()
-    if not cron_secret or not token or token != cron_secret:
+    if not _secret_eq(token, cron_secret):
         abort(403)
 
     from weather import send_morning_greeting
@@ -246,13 +321,14 @@ def _debug_guard():
 
     /test-push-audio 會真的推播到 LINE 群、/test-ffmpeg 會開 subprocess，
     先前兩個都沒有任何驗證，知道 Render 網址的人就能觸發。
+    /test-tts（跑 edge-tts＋ffmpeg）與 /metrics 也走同一道門。
     現在要帶 ?key= 且對得上 DEBUG_ENDPOINT_KEY 才放行；
     沒設這個環境變數就等於整組關閉。
     """
     expected = os.environ.get("DEBUG_ENDPOINT_KEY", "")
     if not expected:
         abort(404)
-    if request.args.get("key", "") != expected:
+    if not _secret_eq(request.args.get("key", ""), expected):
         abort(404)
 
 
@@ -281,6 +357,7 @@ def test_push_audio():
 @app.route("/test-tts")
 def test_tts():
     """Directly test edge-tts generation without going through LINE webhook."""
+    _debug_guard()
     try:
         from api_helpers import text_to_speech, save_tts_audio
         result = text_to_speech("測試語音", "zh-TW")
@@ -296,8 +373,9 @@ def test_tts():
             "render_url_set": bool(base_url),
         }
     except Exception as exc:
-        import traceback
-        return {"error": str(exc), "traceback": traceback.format_exc()}, 500
+        # 細節只進 log，不回給呼叫端
+        logger.exception("test_tts error")
+        return {"error": type(exc).__name__}, 500
 
 
 @app.route("/test-ffmpeg")
@@ -376,6 +454,7 @@ def test_ffmpeg():
 
 @app.route("/metrics")
 def metrics():
+    _debug_guard()
     return {"metrics": _METRICS.snapshot()}
 
 def handle_exception(e):
@@ -415,7 +494,8 @@ def _start_scheduler():
     但 state.py 根本沒有這些函式，一觸發就 ImportError（而且 import 在 try
     之外，連 Telegram 警報都發不出來），所以只是靜靜什麼都沒做。
 
-    實際在跑的是 GitHub Actions（早安走 /daily-push，其餘走各自的 workflow）。
+    實際在跑的是 GitHub Actions 的各個 workflow。早安推播目前沒有任何排程在送：
+    /daily_push 端點存在，但沒有 workflow 呼叫它。
     因此這裡就算修好也不能直接打開，兩邊都跑會讓群組收到重複訊息。
     要啟用得先確認對應的 workflow 已停用，再設 ENABLE_INPROCESS_SCHEDULER=1。
     """
@@ -512,8 +592,9 @@ def _start_scheduler():
             try:
                 from goal_reminder import main as goal_reminder_main
                 goal_reminder_main()
-            except Exception as e:
-                send_telegram_alert(f"十日目標提醒失敗：{e}")
+            except (Exception, SystemExit) as e:
+                # goal_reminder 失敗時用 sys.exit(1) 結束；SystemExit 不是 Exception 的子類
+                send_telegram_alert(f"十日目標提醒失敗：{type(e).__name__} {e}")
 
         scheduler.add_job(_goal_reminder, CronTrigger(hour=21, minute=0, timezone=tz), misfire_grace_time=3600, max_instances=1, coalesce=True)
 
@@ -542,5 +623,5 @@ _start_scheduler()
 
 
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 5000))
+    port = int((os.environ.get("PORT") or "").strip() or 10000)
     app.run(host="0.0.0.0", port=port, threaded=True)

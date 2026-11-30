@@ -2,7 +2,7 @@
 LINE Group Bot — Centralized configuration.
 """
 
-from shared.config import env
+from shared.config import env, env_int
 
 # ─── LINE ─────────────────────────────────────────────────
 CHANNEL_SECRET = env("LINE_CHANNEL_SECRET", "")
@@ -51,10 +51,10 @@ _MEMBER_ZODIACS = {"太后": "雙子", "毛毛": "金牛", "二毛": "魔羯"}
 _MEMBER_BIRTHDAYS = {"太后": "06-07", "毛毛": "04-25", "二毛": "01-04"}
 
 # ─── Scheduler ────────────────────────────────────────────
-DAILY_PUSH_HOUR = int(env("DAILY_PUSH_HOUR", "8"))
-DAILY_PUSH_MINUTE = int(env("DAILY_PUSH_MINUTE", "0"))
-CHECKIN_REMINDER_HOUR = int(env("CHECKIN_REMINDER_HOUR", "20"))
-CHECKIN_REMINDER_MINUTE = int(env("CHECKIN_REMINDER_MINUTE", "0"))
+DAILY_PUSH_HOUR = env_int("DAILY_PUSH_HOUR", 8)
+DAILY_PUSH_MINUTE = env_int("DAILY_PUSH_MINUTE", 0)
+CHECKIN_REMINDER_HOUR = env_int("CHECKIN_REMINDER_HOUR", 20)
+CHECKIN_REMINDER_MINUTE = env_int("CHECKIN_REMINDER_MINUTE", 0)
 
 # ─── Debug ────────────────────────────────────────────────
 DEBUG = env("DEBUG", "").lower() in ("1", "true", "yes")
@@ -68,7 +68,8 @@ SPREADSHEET_ID = env("SPREADSHEET_ID", "")
 
 # ─── Render / hosting ─────────────────────────────────────
 RENDER_EXTERNAL_URL = env("RENDER_EXTERNAL_URL", "")
-PORT = int(env("PORT", "8080"))
+# Render 的 web service 預設注入 PORT=10000（render.yaml／Procfile 都綁 $PORT）
+PORT = env_int("PORT", 10000)
 
 # ─── Cron / Health check secret ───────────────────────────
 CRON_SECRET = env("CRON_SECRET", "")

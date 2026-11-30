@@ -51,38 +51,73 @@ _OM_WMO = {
 }
 
 
-def _parse_date_offset(text: str) -> tuple[int, str] | None:
-    """從中文文字解析日期偏移，回傳 (offset_days, 描述)"""
+# 「大後天」要排在「後天」前面
+_DAY_WORDS = {
+    "大後天": (3, "大後天"), "後天": (2, "後天"),
+    "明天": (1, "明天"), "明日": (1, "明天"),
+    "今天": (0, "今天"), "今日": (0, "今天"), "現在": (0, "今天"),
+}
+_DAY_WORD_PATTERN = "|".join(_DAY_WORDS)
+
+# 「天」後面接「氣」是「這禮拜天氣」的天氣，不是禮拜天（「禮拜天氣溫」例外）
+_WEEKDAY_RE = re.compile(
+    r"(下個?)?(?:星期|禮拜|礼拜|拜|週|周)([一二三四五六日1234567]|天(?!氣(?!溫)))"
+)
+
+# _extract_city 找城市前要先拿掉的日期／時段詞
+_WEEKDAY_TAIL = r"(?:[一二三四五六日末1234567]|天(?!氣(?!溫)))"
+_DATE_WORDS_RE = re.compile(
+    r"小棉襖|" + _DAY_WORD_PATTERN +
+    r"|(?:下個?|這個?|本|上個?)(?:星期|禮拜|礼拜|週|周)" + _WEEKDAY_TAIL + r"?"
+    r"|(?:星期|禮拜|礼拜)" + _WEEKDAY_TAIL + r"?"
+    r"|[週周]" + _WEEKDAY_TAIL +
+    r"|拜[一二三四五六]"
+    r"|早上|上午|中午|下午|晚上|傍晚|半夜|凌晨|清晨|白天"
+)
+
+# 「XX天氣」的 XX 裡不算地名、可以直接丟掉的字
+_PLACE_NOISE_RE = re.compile(
+    r"請問|幫我查|幫忙查|幫我看|幫我|查一下|看一下|問一下|查詢|想知道|想問|告訴我|一下"
+    r"|那邊|那裡|這邊|這裡|外面|戶外|室外|目前|最近|近期|未來|之後"
+    r"|這幾天|這陣子|幾天|昨天|昨晚|前天|今晚|今早|明早|明晚|當天|那天|這天|夜晚|晚間|夜間|早晨"
+    r"|假日|連假|過年|春節|中秋節?|端午節?|跨年|聖誕節?|元旦|國慶|清明"
+    r"|下個?月|這個?月|月底|年底|今年|明年"
+    r"|這種|那種|這個|那個|什麼|甚麼|怎麼樣|怎麼|怎樣|如何"
+)
+_PLACE_RUN_RE = re.compile(r"[\u4e00-\u9fff]+|[A-Za-z]+(?:[ -][A-Za-z]+)*")
+_NOT_PLACE_RE = re.compile(r"[我你妳您他她它誰咱]|大家|覺得|[說問講]$")
+
+
+def _parse_date_offset(text: str, anywhere: bool = False) -> tuple[int, str] | None:
+    """從中文文字解析日期偏移，回傳 (offset_days, 描述)
+
+    anywhere=True：今天/明天/後天/大後天不必在句首（「台北明天天氣」）。
+    預設仍只認句首，因為 commands.py 拿這個函式當「要不要回天氣」的觸發條件，
+    放寬會讓「我明天會晚回家，可以嗎」這種閒聊也被回天氣。
+    """
     text = text.replace(" ", "").replace("?", "").replace("？", "")
-    # 今天
-    if re.search(r"^(今天|今日|現在)", text) or text in ["今天", "今日"]:
-        return (0, "今天")
-    # 明天
-    if re.search(r"^(明天|明日)", text) or text in ["明天", "明日"]:
-        return (1, "明天")
-    # 後天
-    if re.search(r"^(後天)", text) or text in ["後天"]:
-        return (2, "後天")
-    # 大後天
-    if re.search(r"^(大後天)", text) or text in ["大後天"]:
-        return (3, "大後天")
+    # 今天／明天／後天／大後天
+    m = re.search(_DAY_WORD_PATTERN, text) if anywhere else re.match(_DAY_WORD_PATTERN, text)
+    if m:
+        return _DAY_WORDS[m.group(0)]
     # 星期/週/禮拜/周
     weekday_map = {
         "一": 0, "二": 1, "三": 2, "四": 3, "五": 4, "六": 5,
         "日": 6, "天": 6,
         "1": 0, "2": 1, "3": 2, "4": 3, "5": 4, "6": 5, "7": 6,
     }
-    m = re.search(r"(下?[星期週禮礼拜周])([一二三四五六日天1234567])", text)
+    m = _WEEKDAY_RE.search(text)
     if m:
-        prefix = m.group(1)
         day_char = m.group(2)
         target = weekday_map.get(day_char)
         if target is not None:
             today = datetime.now(TW_TZ).weekday()
             diff = (target - today) % 7
-            is_next = prefix.startswith("下")
+            is_next = bool(m.group(1))
             if is_next:
-                offset = diff + 7
+                # 下一個日曆週的那天：先走到下週一，再加到星期X。
+                # 不能用 diff + 7，那樣永遠 >= 7，週日問「下星期一」也會被說超出範圍
+                offset = (7 - today) + target
             else:
                 offset = diff
             name = _WEEKDAY_NAMES[target]
@@ -91,8 +126,8 @@ def _parse_date_offset(text: str) -> tuple[int, str] | None:
     return None
 
 
-def _geocode_city(city_en: str) -> tuple[float, float] | None:
-    """用 Open-Meteo Geocoding API 查城市座標"""
+def _geocode_place(city_en: str) -> tuple[float, float, str, str] | None:
+    """用 Open-Meteo Geocoding API 查城市，回傳 (緯度, 經度, 查到的地名, 國家)"""
     try:
         r = requests.get(
             "https://geocoding-api.open-meteo.com/v1/search",
@@ -102,10 +137,18 @@ def _geocode_city(city_en: str) -> tuple[float, float] | None:
         data = r.json()
         results = data.get("results")
         if results:
-            return results[0]["latitude"], results[0]["longitude"]
+            top = results[0]
+            return (top["latitude"], top["longitude"],
+                    str(top.get("name") or ""), str(top.get("country") or ""))
     except Exception as _exc:
         logger.warning("Geocoding failed: %s", _exc)
     return None
+
+
+def _geocode_city(city_en: str) -> tuple[float, float] | None:
+    """用 Open-Meteo Geocoding API 查城市座標"""
+    found = _geocode_place(city_en)
+    return (found[0], found[1]) if found else None
 
 
 def _get_om_forecast(lat=25.04, lon=121.53):
@@ -325,39 +368,44 @@ def _city_to_en(city: str) -> str:
     return city
 
 
-def get_weather(text):
-    # 先檢查台灣城市
-    city = None
-    for c in TW_CITIES:
-        if c in text:
-            city = c
-            break
+_WTTR_BAD_MARKERS = ("<html", "<!doctype", "sorry", "unknown location", "error", "not found")
 
-    # 沒有台灣城市，嘗試提取任意地點
-    if not city:
-        m = re.search(r'(.+?)(?:的)?天氣', text)
-        if m:
-            city = m.group(1).strip()
-            for prefix in ['今天', '明天', '後天', '大後天', '小棉襖']:
-                if city.startswith(prefix):
-                    city = city[len(prefix):].strip()
-        if not city:
-            city = "台北"
+
+def _fetch_wttr_line(location: str) -> str | None:
+    """查 wttr.in 的一行天氣。回應不像天氣（非 200、空的、太長、HTML、錯誤訊息）回 None，
+    避免把額度用完／503 的錯誤頁貼到群組。連線例外照舊往外丟。"""
+    resp = requests.get(f"https://wttr.in/{location}?format=3&lang=zh&m", timeout=8)
+    if resp.status_code != 200:
+        logger.warning("wttr.in status %s", resp.status_code)
+        return None
+    body = (resp.text or "").strip()
+    if not body or len(body) > 120:
+        return None
+    low = body.lower()
+    if any(k in low for k in _WTTR_BAD_MARKERS):
+        return None
+    return body
+
+
+def get_weather(text):
+    # 句子裡沒有地點才當台北
+    city = _extract_city(text) or "台北"
 
     # 台灣城市用 wttr.in（穩定）
     if city in TW_CITIES:
         try:
-            resp = requests.get(f"https://wttr.in/{city}?format=3&lang=zh&m", timeout=8)
-            return f"🌤 {resp.text.strip()}\n（資料來源：wttr.in）"
+            body = _fetch_wttr_line(city)
+            if not body:
+                return f"天氣查詢失敗，去 Google 查 {city} 天氣吧 😅"
+            return f"🌤 {body}\n（資料來源：wttr.in）"
         except Exception as _exc:
             return f"天氣查詢失敗，去 Google 查 {city} 天氣吧 😅"
 
     # 海外城市：轉英文後用 wttr.in（Render 上中文地點不穩定）
     city_en = _city_to_en(city)
     try:
-        resp = requests.get(f"https://wttr.in/{city_en}?format=3&lang=zh&m", timeout=8)
-        body = resp.text.strip()
-        if "error" in body.lower() or "not found" in body.lower():
+        body = _fetch_wttr_line(city_en)
+        if not body:
             return f"❌ 找不到「{city}」的天氣資料"
         return f"🌤 {body}\n（資料來源：wttr.in）"
     except Exception as _exc:
@@ -579,7 +627,10 @@ def fetch_animal_image(animal: str) -> str | None:
 def fetch_nasa_apod() -> tuple[str, str | None]:
     cached = _daily_cached("nasa_apod")
     if cached:
-        return cached
+        # 快取走 JSON，tuple 讀回來是 list；呼叫端靠 isinstance(tuple) 分文字跟圖片
+        if isinstance(cached, (list, tuple)):
+            return cached[0], (cached[1] if len(cached) > 1 else None)
+        return cached, None
 
     # 如果沒有 API Key，直接用 AI 生成，不要讓使用者等不到回應
     if not NASA_API_KEY:
@@ -805,12 +856,21 @@ def send_morning_greeting():
     holiday = get_festival(today)
     holiday_str = f"今天是{holiday}！" if holiday else ""
 
+    # 沒抓到天氣就不要叫它寫天氣提醒，不然它會自己編一個
+    if weather_info:
+        weather_rule = "加入天氣提醒，如有節日或生日也自然帶入。"
+    else:
+        weather_rule = (
+            "如有節日或生日就自然帶入。"
+            "上面沒有天氣資料，完全不要提到天氣、氣溫、下雨或帶傘，也不要猜。"
+        )
+
     msg = call_gemini(
         f"今天是{date_str}。{weather_info}\n"
         f"{holiday_str}{birthday_str}\n"
         "幫我寫一則給朋友群的早安問候，"
         "輕鬆活潑、120字以內、繁體中文，"
-        "加入天氣提醒，如有節日或生日也自然帶入。"
+        f"{weather_rule}"
         "上面沒有寫節日就代表今天沒有節日，"
         "絕對不要自己補上任何節日、紀念日或提到節慶，也不要猜。"
         "結尾加一個 emoji。不要加大家好。"
@@ -937,14 +997,43 @@ def _extract_city(text: str) -> str | None:
     for c in TW_CITIES:
         if c in text:
             return c
-    m = re.search(r'(.+?)(?:的)?天氣', text)
-    if m:
-        city = m.group(1).strip()
-        for prefix in ['今天', '明天', '後天', '大後天', '小棉襖']:
-            if city.startswith(prefix):
-                city = city[len(prefix):].strip()
-        return city if city else None
-    return None
+    # 先拿掉日期／時段詞，不把「星期五」「早上」拿去當地名查
+    rest = _DATE_WORDS_RE.sub(" ", text)
+    found = [(rest.find(c), -len(c), c) for c in _CITY_MAP if c in rest]
+    if found:
+        return min(found)[2]
+    return _free_text_place(rest)
+
+
+def _free_text_place(rest: str) -> str | None:
+    """「屏東天氣」「tokyo 天氣」：不在對照表的地名，照字面拿去查。
+
+    只看「天氣」前面的字，而且拿掉雜字後要剛好剩一段 2~6 個中文字（或一個英文地名）。
+    沒有「天氣」兩個字的句子不猜（「明天上班要帶傘嗎」不能去查「上班」）。
+    """
+    if "天氣" not in rest:
+        return None
+    before = _PLACE_NOISE_RE.sub(" ", rest.split("天氣", 1)[0])
+    runs = []
+    for run in _PLACE_RUN_RE.findall(before):
+        run = re.sub(r"^[查看問去在到]+|的+$", "", run)
+        if len(run) >= 2:
+            runs.append(run)
+    if len(runs) != 1:
+        return None
+    place = runs[0]
+    if len(place) > (20 if place.isascii() else 6):
+        return None
+    if _NOT_PLACE_RE.search(place) or any(m in place for m in MEMBERS):
+        return None
+    return place
+
+
+def _dated_weather_reply(text: str, place: str, offset: int, desc: str, lat, lon) -> str:
+    # 回覆一定帶地名：沒講地點時是預設的台北，要讓人看得出是哪裡的預報
+    if any(k in text for k in ["下雨", "會不會", "帶傘", "雨"]):
+        return f"📍 {place}\n{_format_om_rain_check(offset, desc, lat, lon)}"
+    return f"🌡 {place} {desc}天氣\n\n{_format_om_weather(offset, desc, lat, lon)}"
 
 
 def get_weather_v2(text: str) -> str:
@@ -952,7 +1041,7 @@ def get_weather_v2(text: str) -> str:
     city = _extract_city(text)
 
     # 檢查是否有日期關鍵詞
-    date_result = _parse_date_offset(text)
+    date_result = _parse_date_offset(text, anywhere=True)
     if date_result:
         offset, desc = date_result
         if offset >= 7:
@@ -961,17 +1050,18 @@ def get_weather_v2(text: str) -> str:
         # 海外城市（非台灣）→ 先用 geocoding 找座標，再用 Open-Meteo 詳細預報
         if city and city not in TW_CITIES:
             city_en = _city_to_en(city)
-            coords = _geocode_city(city_en)
-            if coords:
-                lat, lon = coords
-                if any(k in text for k in ["下雨", "會不會", "帶傘", "雨"]):
-                    return _format_om_rain_check(offset, desc, lat, lon)
-                return f"🌡 {desc}天氣\n\n{_format_om_weather(offset, desc, lat, lon)}"
+            found = _geocode_place(city_en)
+            if found:
+                lat, lon, name, country = found
+                # geocoder 是模糊比對，把實際查到的地名也寫出來
+                extra = "・".join(dict.fromkeys(
+                    p for p in (name, country) if p and p not in (city, city_en)))
+                place = f"{city}（{extra}）" if extra else city
+                return _dated_weather_reply(text, place, offset, desc, lat, lon)
             # geocoding 失敗則 fallback wttr.in
             try:
-                resp = requests.get(f"https://wttr.in/{city_en}?format=3&lang=zh&m", timeout=8)
-                body = resp.text.strip()
-                if "error" in body.lower() or "not found" in body.lower():
+                body = _fetch_wttr_line(city_en)
+                if not body:
                     return f"❌ 找不到「{city}」的天氣資料"
                 return f"🌤 {body}\n（資料來源：wttr.in）"
             except Exception:
@@ -979,9 +1069,7 @@ def get_weather_v2(text: str) -> str:
 
         # 台灣城市 + 日期 → Open-Meteo（使用該城市座標）
         lat, lon = _TW_COORDS.get(city, (25.04, 121.53))
-        if any(k in text for k in ["下雨", "會不會", "帶傘", "雨"]):
-            return _format_om_rain_check(offset, desc, lat, lon)
-        return f"🌡 {desc}天氣\n\n{_format_om_weather(offset, desc, lat, lon)}"
+        return _dated_weather_reply(text, city or "台北", offset, desc, lat, lon)
 
     # 無日期，維持原有邏輯
     if not city:

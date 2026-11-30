@@ -1,4 +1,5 @@
 import os
+import sys
 import requests
 
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
@@ -6,10 +7,13 @@ CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 
 def get_homework():
+    """成功回傳文字，失敗回傳 None（呼叫端不發送、直接結束）。"""
     if not GEMINI_API_KEY:
-        return "（API key 未設定）"
+        print("GEMINI_API_KEY not set")
+        return None
     try:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
+        # 金鑰放 header，不放 URL：連線失敗的例外訊息會帶完整 URL
+        url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
         payload = {
             "contents": [{
                 "parts": [{
@@ -37,11 +41,18 @@ def get_homework():
                 }]
             }]
         }
-        resp = requests.post(url, json=payload, timeout=15)
+        resp = requests.post(
+            url, json=payload, headers={"x-goog-api-key": GEMINI_API_KEY}, timeout=15
+        )
+        if resp.status_code != 200:
+            print(f"Weekly homework generation failed: HTTP {resp.status_code}")
+            return None
         data = resp.json()
-        return data["candidates"][0]["content"]["parts"][0]["text"].strip()
+        return data["candidates"][0]["content"]["parts"][0]["text"].strip() or None
     except Exception as e:
-        return f"（作業生成失敗：{e}）"
+        # 不印例外內容，只印型別
+        print(f"Weekly homework generation failed: {type(e).__name__}")
+        return None
 
 if __name__ == "__main__":
     from datetime import datetime, timezone, timedelta
@@ -52,6 +63,9 @@ if __name__ == "__main__":
         exit(0)
 
     homework = get_homework()
+    if not homework:
+        # 生成失敗就不發、也不標記已執行，讓 workflow 顯示失敗
+        sys.exit(1)
 
     message = (
         "📋 本週語言作業來囉！\n\n"
@@ -63,9 +77,17 @@ if __name__ == "__main__":
     if len(message) > 4096:
         message = message[:4090] + "..."
 
-    requests.post(
-        f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-        data={"chat_id": CHAT_ID, "text": message},
-        timeout=10,
-    )
+    try:
+        tg_resp = requests.post(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+            data={"chat_id": CHAT_ID, "text": message},
+            timeout=10,
+        )
+    except Exception as e:
+        # 例外訊息會帶含 bot token 的 URL，只印型別
+        print(f"Weekly homework Telegram send failed: {type(e).__name__}")
+        sys.exit(1)
+    if not tg_resp.ok:
+        print(f"Weekly homework Telegram send failed: HTTP {tg_resp.status_code}")
+        sys.exit(1)
     set_setting("weekly_homework_last_run", today)

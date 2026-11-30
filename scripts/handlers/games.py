@@ -8,10 +8,20 @@ import random
 from config import MEMBERS
 
 
+def _split_pair(arg: str) -> list:
+    tokens = arg.split()
+    if len(tokens) >= 2:
+        # 有空白就以空白為準，名字裡的 x／和 不拆（Alex、和平）；單獨的連接詞丟掉
+        return [t for t in tokens if not re.fullmatch(r'[和與跟＆&×xX]+', t)]
+    # 沒有空白才用連接詞拆；x 夾在英文字母中間時是名字的一部分
+    parts = [p for p in re.split(r'[和與跟＆&×]+|(?<![A-Za-z])[xX](?![A-Za-z])', arg) if p.strip()]
+    return parts if len(parts) >= 2 else [arg.strip()]
+
+
 def handle_pairing(text) -> str:
     m = re.match(r'^配對\s+(.+)', text)
     if m:
-        parts = [p.strip() for p in re.split(r'[\s和與跟＆&×x]+', m.group(1)) if p.strip()]
+        parts = _split_pair(m.group(1))
         a = parts[0] if len(parts) >= 1 else random.choice(MEMBERS)
         b = parts[1] if len(parts) >= 2 else random.choice([x for x in MEMBERS if x != a] or MEMBERS)
     else:
@@ -35,7 +45,8 @@ def handle_pairing(text) -> str:
 
 def handle_dice(text) -> str:
     m = re.search(r'搖?(\d+)\s*[顆個]', text)
-    n = min(int(m.group(1)), 10) if m else 1
+    # 位數太多時 int() 會丟 ValueError（Python 整數字串上限），反正上限就是 10 顆
+    n = (min(int(m.group(1)), 10) if len(m.group(1)) <= 4 else 10) if m else 1
     results = [random.randint(1, 6) for _ in range(n)]
     faces = ["⚀", "⚁", "⚂", "⚃", "⚄", "⚅"]
     if n == 1:

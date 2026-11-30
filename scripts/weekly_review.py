@@ -4,6 +4,9 @@
 支援：沒設目標、單一目標、多目標
 """
 
+import sys
+
+import goal_tracker
 from goal_tracker import (
     get_cycle_info, get_goals, get_checkin_stats,
     get_checkin_log, get_completed_goals,
@@ -17,10 +20,19 @@ from config import MEMBERS
 def main():
     cycle_id, day, _ = get_cycle_info()
     total_days = get_cycle_total(cycle_id)
+    # 完成率的分母用「已經過的天數」；用整個週期天數的話，週期剛開始時全勤也只有 20%
+    elapsed = max(1, min(day, total_days))
 
-    goals = get_goals(cycle_id)
-    stats = get_checkin_stats(cycle_id)
-    log = get_checkin_log(cycle_id)
+    # 讀取失敗時非 strict 的讀取會回空 dict，看起來就像「大家都沒設目標／沒打卡」。
+    # preflight 只證明讀得到一次，所以之後每一次讀取也都用 strict，任何一次失敗就整則不發
+    try:
+        goal_tracker.sheets_preflight()
+        goals = get_goals(cycle_id, strict=True)
+        stats = get_checkin_stats(cycle_id, strict=True)
+        log = get_checkin_log(cycle_id, strict=True)
+    except goal_tracker.SheetsUnavailable as exc:
+        print(f"Sheets unavailable, nothing sent: {exc}")
+        sys.exit(1)
     completed = get_completed_goals(cycle_id)
 
     # 統計每個人
@@ -36,22 +48,22 @@ def main():
             total_goal_days = 0
             for g in member_goals:
                 if is_goal_completed(member, g, completed):
-                    cnt = total_days
+                    cnt = elapsed
                 else:
-                    cnt = _goal_days_from_log(member_log, g)
+                    cnt = _goal_days_from_log(member_log, g, member_goals)
                 total_goal_days += cnt
                 goal_details.append({
                     "keyword": _goal_keyword(g),
                     "days": cnt,
                     "completed": is_goal_completed(member, g, completed),
                 })
-            # 綜合完成率 = 所有目標完成天數 / (目標數 * 週期天數)
-            rate = total_goal_days / (len(member_goals) * total_days) if total_days > 0 else 0
+            # 綜合完成率 = 所有目標完成天數 / (目標數 * 已過天數)
+            rate = min(1.0, total_goal_days / (len(member_goals) * elapsed))
             rankings.append({
                 "member": member,
                 "rate": rate,
                 "checked": len(checked_days),
-                "total": total_days,
+                "total": elapsed,
                 "has_goals": True,
                 "goal_details": goal_details,
             })
@@ -61,7 +73,7 @@ def main():
                 "member": member,
                 "rate": 0,
                 "checked": len(checked_days),
-                "total": total_days,
+                "total": elapsed,
                 "has_goals": False,
                 "goal_details": [],
             })
@@ -86,7 +98,7 @@ def main():
                 if gd["completed"]:
                     goal_parts.append(f"{gd['keyword']} ✅")
                 else:
-                    goal_parts.append(f"{gd['keyword']} {gd['days']}/{total_days}")
+                    goal_parts.append(f"{gd['keyword']} {gd['days']}/{elapsed}")
             goal_str = " ｜ ".join(goal_parts)
             lines.append(f"{medal} {r['member']}：{goal_str}")
 
@@ -120,7 +132,9 @@ def main():
     )
 
     msg = polished or stats_text
-    send_line_message(msg)
+    if send_line_message(msg) is False:
+        print("Weekly review: LINE push failed")
+        sys.exit(1)
     print(f"Weekly review sent at {_now().strftime('%H:%M')}")
 
 

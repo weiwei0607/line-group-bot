@@ -8,8 +8,10 @@
 """
 
 import os
+import sys
 import logging
 from datetime import datetime, timedelta, timezone
+import goal_tracker
 from goal_tracker import (
     get_cycle_info, get_checkin_stats, get_goals,
     get_today_checkins, build_summary_text, get_next_cycle_start,
@@ -20,12 +22,27 @@ from utils import send_line_message
 from config import MEMBERS
 
 
+def _u16len(s):
+    """LINE 的 mention index／length 以 UTF-16 單位計算（🎯 這類字佔 2 個單位）"""
+    return len(s.encode("utf-16-le")) // 2
+
+
+def _mention(lines, line, member, user_id):
+    """line 接在 lines 後面時，其中「@暱稱」的 mention（index 指向 @，不是行首）"""
+    prefix = "\n".join(lines) + "\n" if lines else ""
+    return {
+        "index": _u16len(prefix + line[:line.index("@")]),
+        "length": _u16len("@" + member),
+        "userId": user_id,
+    }
+
+
 def build_daily_checkin_reminder(cycle_id, day, total):
     """每天晚上提醒還沒打卡的人。
     回傳 (text, mentions)，mentions 供 LINE @mention 使用。
     """
-    goals = get_goals(cycle_id)
-    today_checkins = get_today_checkins(cycle_id)
+    goals = get_goals(cycle_id, strict=True)
+    today_checkins = get_today_checkins(cycle_id, strict=True)
 
     missing_checkin = [m for m in goals if m not in today_checkins]
     done = [m for m in goals if m in today_checkins]
@@ -47,17 +64,17 @@ def build_daily_checkin_reminder(cycle_id, day, total):
     for m in missing_checkin:
         user_id = get_user_id_by_nickname(m)
         if user_id:
-            idx = len("\n".join(lines) + "\n") if lines else 0
-            lines.append(f"@{m} 還沒打卡！")
-            mentions.append({"index": idx, "length": len(m) + 1, "userId": user_id})
+            line = f"@{m} 還沒打卡！"
+            mentions.append(_mention(lines, line, m, user_id))
+            lines.append(line)
         else:
             lines.append(f"❌ {m} 還沒打卡！")
     for m in no_goals:
         user_id = get_user_id_by_nickname(m)
         if user_id:
-            idx = len("\n".join(lines) + "\n") if lines else 0
-            lines.append(f"@{m} 還沒設目標！")
-            mentions.append({"index": idx, "length": len(m) + 1, "userId": user_id})
+            line = f"@{m} 還沒設目標！"
+            mentions.append(_mention(lines, line, m, user_id))
+            lines.append(line)
         else:
             lines.append(f"⚠️ {m} 還沒設目標！")
     lines.append(f"\n快去打卡！輸入：打卡 今天做了XXX")
@@ -67,8 +84,8 @@ def build_daily_checkin_reminder(cycle_id, day, total):
 
 
 def build_midcycle_reminder(cycle_id, day, total):
-    stats = get_checkin_stats(cycle_id)
-    goals = get_goals(cycle_id)
+    stats = get_checkin_stats(cycle_id, strict=True)
+    goals = get_goals(cycle_id, strict=True)
     all_members = sorted(set(list(goals.keys()) + list(stats.keys()) + MEMBERS))
 
     lines = [f"📣 十日目標中期提醒（第 {day}/{total} 天）\n"]
@@ -80,9 +97,9 @@ def build_midcycle_reminder(cycle_id, day, total):
         user_id = get_user_id_by_nickname(member)
         behind = count < day // 2 or not goals.get(member)
         if user_id and behind:
-            idx = len("\n".join(lines) + "\n") if lines else 0
-            lines.append(f"{status} @{member}：{bar} {count}/{day} 天")
-            mentions.append({"index": idx, "length": len(member) + 1, "userId": user_id})
+            line = f"{status} @{member}：{bar} {count}/{day} 天"
+            mentions.append(_mention(lines, line, member, user_id))
+            lines.append(line)
         else:
             lines.append(f"{status} {member}：{bar} {count}/{day} 天")
         if not goals.get(member):
@@ -93,8 +110,8 @@ def build_midcycle_reminder(cycle_id, day, total):
 
 
 def build_final_reminder(cycle_id, day, total):
-    stats = get_checkin_stats(cycle_id)
-    goals = get_goals(cycle_id)
+    stats = get_checkin_stats(cycle_id, strict=True)
+    goals = get_goals(cycle_id, strict=True)
     all_members = sorted(set(list(goals.keys()) + list(stats.keys()) + MEMBERS))
 
     lines = [f"⚡ 最後衝刺！週期還剩 {total - day + 1} 天\n"]
@@ -105,9 +122,9 @@ def build_final_reminder(cycle_id, day, total):
         user_id = get_user_id_by_nickname(member)
         behind = count < total or not goals.get(member)
         if user_id and behind:
-            idx = len("\n".join(lines) + "\n") if lines else 0
-            lines.append(f"  @{member}：{bar} {count}/{total}")
-            mentions.append({"index": idx, "length": len(member) + 1, "userId": user_id})
+            line = f"  @{member}：{bar} {count}/{total}"
+            mentions.append(_mention(lines, line, member, user_id))
+            lines.append(line)
         else:
             lines.append(f"  {member}：{bar} {count}/{total}")
     lines.append("\n還沒打卡的趕快補！🏃")
@@ -124,7 +141,7 @@ def build_next_cycle_reminder():
 
 
 def build_day1_reminder(cycle_id, total):
-    goals = get_goals(cycle_id)
+    goals = get_goals(cycle_id, strict=True)
     missing = [m for m in MEMBERS if m not in goals]
     if not missing:
         return None, []
@@ -133,9 +150,9 @@ def build_day1_reminder(cycle_id, total):
     for m in missing:
         user_id = get_user_id_by_nickname(m)
         if user_id:
-            idx = len("\n".join(lines) + "\n") if lines else 0
-            lines.append(f"@{m} 還沒設目標！")
-            mentions.append({"index": idx, "length": len(m) + 1, "userId": user_id})
+            line = f"@{m} 還沒設目標！"
+            mentions.append(_mention(lines, line, m, user_id))
+            lines.append(line)
         else:
             lines.append(f"⚠️ {m} 還沒設目標！")
     lines.append("")
@@ -144,7 +161,9 @@ def build_day1_reminder(cycle_id, total):
     return "\n".join(lines), mentions
 
 
-def check_todos():
+def build_todo_messages():
+    """待辦提醒 + 公審的訊息文字（只組字串，不推播）"""
+    messages = []
     now = datetime.now(TW_TZ)
     today = now.strftime("%Y-%m-%d")
     tomorrow = (now + timedelta(days=1)).strftime("%Y-%m-%d")
@@ -156,7 +175,7 @@ def check_todos():
         for t in tmr_todos:
             lines.append(f"📌 {t['member']}：{t['content']}")
         lines.append("\n記得完成後傳「完成待辦 [事項]」")
-        send_line_message("\n".join(lines))
+        messages.append("\n".join(lines))
 
     # 當天提醒（今天要做的）
     today_todos = get_todos_by_date(today)
@@ -164,7 +183,7 @@ def check_todos():
         lines = ["📢 今日待辦！快去做！\n"]
         for t in today_todos:
             lines.append(f"📌 {t['member']}：{t['content']}")
-        send_line_message("\n".join(lines))
+        messages.append("\n".join(lines))
 
     # 公審：逾期未完成
     overdue = get_overdue_todos()
@@ -173,7 +192,67 @@ def check_todos():
         for t in overdue:
             lines.append(f"⚠️ {t['member']} 說要做「{t['content']}」，到現在還沒做！！")
         lines.append("\n快來問問他們怎麼了 👀👀👀")
-        send_line_message("\n".join(lines))
+        messages.append("\n".join(lines))
+    return messages
+
+
+def check_todos():
+    """回傳各則推播的結果（send_line_message 的回傳值），供呼叫端判斷有沒有被 LINE 拒絕"""
+    return [send_line_message(text) for text in build_todo_messages()]
+
+
+def build_run_messages(cycle_id, day, total):
+    """把這次執行要推的訊息全部組好（只讀取、不推播）。
+    回傳 (messages, sent)：messages 是依推播順序排好的 [(text, mentions 或 None)]。
+    任何一次 Sheets 讀取失敗都會丟 SheetsUnavailable，這樣不會發生「推到一半才發現讀不到」。
+    """
+    messages = []
+    sent = []
+
+    # 第 1 天：催未設目標的人
+    if day == 1:
+        day1_msg, day1_mentions = build_day1_reminder(cycle_id, total)
+        if day1_msg:
+            messages.append((day1_msg, day1_mentions))
+            sent.append("day1 goal reminder")
+
+    # 每天都發：今日打卡提醒
+    daily_msg, daily_mentions = build_daily_checkin_reminder(cycle_id, day, total)
+    if daily_msg:
+        if daily_mentions:
+            logging.info("[goal_reminder] text=%r", daily_msg)
+            logging.info("[goal_reminder] mentions=%s", daily_mentions)
+            # Sanity check: verify every mention points to valid substring
+            for m in daily_mentions:
+                sub = daily_msg.encode("utf-16-le")[m["index"]*2:(m["index"]+m["length"])*2].decode("utf-16-le", "replace")
+                logging.info("[goal_reminder] mention substring: %r", sub)
+        messages.append((daily_msg, daily_mentions))
+        sent.append("daily checkin reminder")
+
+    # 第 5 天額外發：中期提醒
+    if day == 5:
+        mid_msg, mid_mentions = build_midcycle_reminder(cycle_id, day, total)
+        messages.append((mid_msg, mid_mentions))
+        sent.append("mid-cycle reminder")
+
+    # 倒數第 2 天：最後衝刺 + 提醒設下輪目標
+    elif day == total - 1 and total > 3:
+        final_msg, final_mentions = build_final_reminder(cycle_id, day, total)
+        messages.append((final_msg, final_mentions))
+        messages.append((build_next_cycle_reminder(), None))
+        sent.append("final sprint reminder + next cycle")
+
+    # 最後一天：週期總結 + 再次提醒設下輪目標
+    elif day == total:
+        messages.append((build_summary_text(cycle_id), None))
+        messages.append((build_next_cycle_reminder(), None))
+        sent.append("cycle summary + next cycle")
+
+    # 待辦提醒 + 公審
+    messages.extend((text, None) for text in build_todo_messages())
+    sent.append("todo check")
+
+    return messages, sent
 
 
 def main():
@@ -192,54 +271,33 @@ def main():
         return
 
     cycle_id, day, total = get_cycle_info()
-    sent = []
 
-    # 第 1 天：催未設目標的人
-    if day == 1:
-        day1_msg, day1_mentions = build_day1_reminder(cycle_id, total)
-        if day1_msg:
-            send_line_message(day1_msg, mentions=day1_mentions)
-            sent.append("day1 goal reminder")
+    # 讀取失敗時非 strict 的讀取會回空 dict，看起來就像「大家都沒設目標／沒打卡」。
+    # 所以先確認讀得到，並把所有訊息組好之後才開始推；任何一次讀取失敗就整包不發、不寫 last_run
+    try:
+        goal_tracker.sheets_preflight()
+        messages, sent = build_run_messages(cycle_id, day, total)
+    except goal_tracker.SheetsUnavailable as exc:
+        print(f"Sheets unavailable, nothing sent: {exc}")
+        sys.exit(1)
 
-    # 每天都發：今日打卡提醒
-    daily_msg, daily_mentions = build_daily_checkin_reminder(cycle_id, day, total)
-    if daily_msg:
-        if daily_mentions:
-            logging.info("[goal_reminder] text=%r", daily_msg)
-            logging.info("[goal_reminder] mentions=%s", daily_mentions)
-            # Sanity check: verify every mention points to valid substring
-            for m in daily_mentions:
-                sub = daily_msg[m["index"]:m["index"]+m["length"]]
-                logging.info("[goal_reminder] mention substring: %r", sub)
-        send_line_message(daily_msg, mentions=daily_mentions)
-        sent.append("daily checkin reminder")
+    results = []  # 每則推播的回傳值；只有明確回 False 才算失敗
+    for text, mentions in messages:
+        if mentions is None:
+            results.append(send_line_message(text))
+        else:
+            results.append(send_line_message(text, mentions=mentions))
 
-    # 第 5 天額外發：中期提醒
-    if day == 5:
-        mid_msg, mid_mentions = build_midcycle_reminder(cycle_id, day, total)
-        send_line_message(mid_msg, mentions=mid_mentions)
-        sent.append("mid-cycle reminder")
-
-    # 倒數第 2 天：最後衝刺 + 提醒設下輪目標
-    elif day == total - 1 and total > 3:
-        final_msg, final_mentions = build_final_reminder(cycle_id, day, total)
-        send_line_message(final_msg, mentions=final_mentions)
-        send_line_message(build_next_cycle_reminder())
-        sent.append("final sprint reminder + next cycle")
-
-    # 最後一天：週期總結 + 再次提醒設下輪目標
-    elif day == total:
-        send_line_message(build_summary_text(cycle_id))
-        send_line_message(build_next_cycle_reminder())
-        sent.append("cycle summary + next cycle")
-
-    # 待辦提醒 + 公審
-    check_todos()
-    sent.append("todo check")
+    failed = sum(1 for r in results if r is False)
+    if failed:
+        # 不寫 last_run，修好後同一天還能重跑
+        print(f"Day {day}/{total}: {failed}/{len(results)} LINE push(es) failed (attempted {sent})")
+        sys.exit(1)
 
     print(f"Day {day}/{total}: sent {sent}")
 
-
     set_setting("goal_reminder_last_run", today)
+
+
 if __name__ == "__main__":
     main()

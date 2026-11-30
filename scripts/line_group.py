@@ -1,4 +1,5 @@
 import os
+import sys
 import random
 from datetime import datetime, timezone, timedelta
 from utils import call_gemini, send_line_message
@@ -106,19 +107,26 @@ def get_declutter_direction():
     result = call_gemini(prompt)
     return result or f"🧹 今日斷捨離：來整理一下{target}吧！清掉沒用的，讓空間更清爽 ✨"
 
+results = []  # 每則推播的回傳值；只有明確回 False 才算失敗
+
 # 發送群組互動訊息
 group_msg = get_group_message()
 if group_msg:
-    send_line_message(group_msg)
+    results.append(send_line_message(group_msg))
 
 # 發送日文學習內容
 jp_content = get_japanese_content()
-send_line_message(jp_content)
+results.append(send_line_message(jp_content))
 
 # 每 5 天推薦一次學習資源
 if should_show_resource() and not is_sunday:
-    send_line_message(get_resource())
+    results.append(send_line_message(get_resource()))
 
 # 每天發斷捨離方向
 declutter = get_declutter_direction()
-send_line_message(declutter)
+results.append(send_line_message(declutter))
+
+failed = sum(1 for r in results if r is False)
+if failed:
+    print(f"line_group: {failed}/{len(results)} LINE push(es) failed")
+    sys.exit(1)
