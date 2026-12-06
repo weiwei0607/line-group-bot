@@ -162,8 +162,21 @@ def is_unspaced_reminder(text: str) -> bool:
         if text.startswith("提醒" + name) and re.match(
                 rf'^\s*(?:{_DATE_WORD}|\d{{1,2}}[/月]\d{{1,2}}日?|{_TIME_EXPR})',
                 text[2 + len(name):]):
+            parsed = _extract_reminder_ex(text)
+            if not parsed or parsed[0] != name:
+                return False
+            content = parsed[2]
+            # 問句、天氣（原本會回天氣）、稱讚／陳述（「今天辛苦了」「明天是星期六」）不是要記的事
+            if (not content or re.search(r'[嗎呢?？][\s!！~～。.]*$', content)
+                    or any(k in content for k in _UNSPACED_WEATHER_WORDS)
+                    or re.match(r'(?:是|很|好(?!好)|辛苦|真|有夠|不錯)', content)):
+                return False
             return True
     return False
+
+
+# 跟 commands.py 天氣分支的關鍵字同一組：含這些字的照舊交給天氣
+_UNSPACED_WEATHER_WORDS = ("天氣", "下雨", "帶傘", "氣溫", "溫度", "適合出門", "出門嗎")
 
 
 def _extract_reminder(text: str) -> tuple | None:

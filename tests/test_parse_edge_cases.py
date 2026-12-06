@@ -41,7 +41,7 @@ def fake_clock(now):
 class CountdownDecimalTests(unittest.TestCase):
     def test_decimal_with_unit_is_not_a_date(self):
         # 「倒數」開頭的照舊回格式說明（是在叫倒數，只是給的不是日期）
-        for text in ("倒數 3.5小時", "倒數 1.5天", "倒數 2.5 公里", "倒數3.5小時"):
+        for text in ("倒數 3.5小時", "倒數 1.5天", "倒數3.5小時", "倒數 2.5公里", "倒數 2.5km"):
             with self.subTest(text=text):
                 out = countdown(text)
                 self.assertNotIn("3/5", out)
@@ -49,11 +49,31 @@ class CountdownDecimalTests(unittest.TestCase):
                 self.assertNotIn("2/5", out)
                 self.assertTrue(out.startswith("格式："), out)
 
-    def test_plain_decimal_in_chat_gets_no_reply(self):
-        for text in ("還有幾天 距離 1.5", "體重還有幾天能減到55.5", "距離目標還有幾天 還差2.5",
-                     "還有幾天到1.5"):
+    def test_longer_number_in_chat_gets_no_reply(self):
+        for text in ("體重還有幾天能減到55.5", "距離 1.2.3 還有幾天", "還有幾天 距離 3.45公斤"):
             with self.subTest(text=text):
                 self.assertIsNone(countdown(text))
+
+    def test_bare_single_digit_dotted_is_a_date_as_deployed(self):
+        # 沒有單位、不是更長數字的一部分：照部署版當日期（dispatch._DATE 本來就收這些寫法）
+        cases = {
+            "距離 3.8": "3/8", "距離3.8？": "3/8", "距離 3.8 還有多久": "3/8", "還有幾天到 3.8": "3/8",
+            "還有幾天 1.1": "1/1", "距離12.5": "12/5", "距離 10.1": "10/1", "距離5.2": "5/2",
+            "距離 5.1": "5/1", "還有幾天 距離 1.5": "1/5", "還有幾天到1.5": "1/5", "倒數 2.5 公里": "2/5",
+        }
+        for text, label in cases.items():
+            with self.subTest(text=text):
+                self.assertIn(f"距離 {label}", countdown(text) or "")
+
+    def test_label_after_date_is_not_a_unit(self):
+        cases = {
+            "倒數 10.31 萬聖節": "10/31", "倒數 1.1 元旦": "1/1", "倒數 11.11 折扣": "11/11",
+            "倒數 5.20 週年": "5/20", "倒數 1.28 年夜飯": "1/28", "倒數 3.14 度假": "3/14",
+            "倒數 12.25 百貨週年慶": "12/25", "倒數 1.28年夜飯": "1/28", "倒數 3.14度假": "3/14",
+        }
+        for text, label in cases.items():
+            with self.subTest(text=text):
+                self.assertIn(f"距離 {label}", countdown(text) or "")
 
     def test_real_dates_still_count_down(self):
         cases = {
@@ -62,7 +82,7 @@ class CountdownDecimalTests(unittest.TestCase):
             "距離 1.15": "1/15", "距離1.15還有幾天": "1/15", "距離 12.25號": "12/25",
             "倒數 2026/12/25 聖誕節": "12/25", "距離 2027.1.1": "1/1", "倒數 2027.1.1": "1/1",
             "到 2026-12-25 還有幾天？": "12/25", "還有幾天到12.25": "12/25", "距離12/25還有幾天": "12/25",
-            # 個位數的點分日期：明講「倒數」或緊接「還有幾天／號」才算
+            # 個位數的點分日期
             "倒數 1.1": "1/1", "倒數 6.5": "6/5", "6.5還有幾天": "6/5", "距離 1.5號": "1/5",
         }
         for text, label in cases.items():
@@ -100,6 +120,13 @@ class CountdownLeapDayTests(unittest.TestCase):
         self.assertIn("2027年沒有 2/29", out)
         self.assertIn("2028年2月29日", out)
 
+    def test_year_before_leap_year_counts_down_normally(self):
+        dec27 = _dt.datetime(2027, 12, 9, 10, 30, tzinfo=TW_TZ)
+        out = countdown("倒數 2/29", dec27)
+        self.assertEqual(out, f"📅 距離 2/29 還有 {(_dt.date(2028, 2, 29) - dec27.date()).days} 天")
+        feb27 = _dt.datetime(2027, 2, 28, 10, 0, tzinfo=TW_TZ)
+        self.assertIn("2027年沒有 2/29", countdown("倒數 2/29", feb27))
+
     def test_other_impossible_dates_unchanged(self):
         self.assertTrue(countdown("倒數 2/30").startswith("格式："))
         self.assertTrue(countdown("倒數 13/1").startswith("格式："))
@@ -115,7 +142,8 @@ class CountdownRoutingTests(RoutingBase):
         mock.patch.object(goal_tracker, "_now", return_value=DEC).start()
 
     def test_decimals(self):
-        self.assertEqual(self.run_text("還有幾天 距離 1.5"), [])
+        self.assertEqual(self.run_text("還有幾天 距離 1.5"), ["📅 距離 1/5 還有 27 天"])  # 照部署版
+        self.assertEqual(self.run_text("距離 3.8"), ["📅 距離 3/8 還有 89 天"])
         self.assertEqual(self.run_text("體重還有幾天能減到55.5"), [])
         out = self.run_text("倒數 3.5小時")
         self.assertEqual(len(out), 1)
@@ -204,6 +232,24 @@ class ReminderTests(unittest.TestCase):
         add.assert_not_called()
         self.assertIn("2029年沒有 2/29", out)
 
+    def test_feb29_in_year_before_leap_year_is_saved(self):
+        out, add = self._add("提醒我 2/29 繳費", _dt.datetime(2027, 12, 9, 10, 30, tzinfo=TW_TZ))
+        self.assertEqual(add.call_args[0][1], "2028-02-29")
+        out, add = self._add("提醒我 2/29 繳費", _dt.datetime(2027, 2, 28, 10, 0, tzinfo=TW_TZ))
+        add.assert_not_called()
+        self.assertIn("2027年沒有 2/29", out)
+
+    def test_unspaced_chat_and_questions_are_not_reminders(self):
+        for text in ("提醒毛毛明天會下雨嗎", "提醒毛毛明天天氣", "提醒太后今天天氣好冷", "提醒太后今天辛苦了",
+                     "提醒毛毛今天很乖", "提醒二毛明天是星期六", "提醒太后明天", "提醒毛毛明天要帶傘",
+                     "提醒太后明天買菜嗎", "提醒毛毛明天去哪裡？"):
+            with self.subTest(text=text):
+                self.assertFalse(todos.is_unspaced_reminder(text))
+        for text in ("提醒太后明天買菜", "提醒毛毛下週二帶便當", "提醒太后今天晚上九點吃藥",
+                     "提醒太后明天好好休息", "提醒毛毛明天太后生日"):
+            with self.subTest(text=text):
+                self.assertTrue(todos.is_unspaced_reminder(text))
+
     def test_other_bad_dates_unchanged(self):
         for text in ("提醒我 2/30 做事", "提醒我 13/1 做事"):
             out, add = self._add(text)
@@ -234,6 +280,16 @@ class UnspacedReminderRoutingTests(RoutingBase):
         for text in ("提醒太后明天買菜", "提醒毛毛下週二帶便當"):
             self.sent.clear()
             self.assertEqual(self.run_text(text), ["<提醒>"], text)
+
+    def test_weather_questions_still_get_weather(self):
+        for text in ("提醒毛毛明天會下雨嗎", "提醒毛毛明天天氣"):
+            self.assertEqual(self.run_text(text), ["<天氣>"], text)
+        # 陳述句回不回天氣由 commands.py 的天氣分支決定；這裡只管不會記成提醒
+        self.assertNotIn("<提醒>", self.run_text("提醒太后今天天氣好冷"))
+
+    def test_praise_is_not_saved(self):
+        for text in ("提醒太后今天辛苦了", "提醒毛毛今天很乖", "提醒二毛明天是星期六"):
+            self.assertNotIn("<提醒>", self.run_text(text), text)
 
     def test_chat_stays_silent(self):
         for text in ("提醒大家明天要帶傘", "提醒一下明天要帶傘", "提醒媽媽明天回診", "提醒太后吃藥"):
