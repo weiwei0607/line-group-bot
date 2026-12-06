@@ -235,6 +235,7 @@ EXPECTED_CRON = {
     "keep_alive.yml": ["4,9,14,19,24,29,34,39,44,49,54,59 * * * *"],
     "line_group.yml": [],
     "silence_check.yml": ["0 4 * * *"],
+    "tests.yml": [],  # PR 與 push 到 main 時跑測試，沒有排程
     "weekly_homework.yml": ["0 1 * * 1"],
     "weekly_quiz.yml": ["0 2 * * 0"],
     "weekly_review.yml": ["0 12 * * 0"],
