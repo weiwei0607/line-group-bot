@@ -70,13 +70,16 @@ def run_script(filename, gemini=None, telegram=None, last_run=None, env=None):
     # 用假的 goal_tracker，避免碰到真實 Sheets（也不受其他檔案變動影響）
     fake_gt = types.ModuleType("goal_tracker")
     fake_gt.TW_TZ = TW_TZ
-    fake_gt.get_setting = lambda key, default=None: last_run
+    fake_gt.get_setting = lambda key, default=None, strict=False: last_run
     fake_gt.set_setting = lambda key, value: written.append((key, value)) or True
+    fake_gt.SheetsUnavailable = type("SheetsUnavailable", (Exception,), {})
 
     full_env = {
         "TELEGRAM_BOT_TOKEN": TG_TOKEN,
         "TELEGRAM_CHAT_ID": "424242",
         "GEMINI_API_KEY": GEMINI_KEY,
+        # 這裡測的是真實日期下的 CLI；星期檢查另在 test_cron_run.py 用固定時鐘測
+        "FORCE_RUN": "1",
     }
     full_env.update(env or {})
 
@@ -230,6 +233,7 @@ EXPECTED_CRON = {
     "keep_alive.yml": ["4,9,14,19,24,29,34,39,44,49,54,59 * * * *"],
     "line_group.yml": [],
     "silence_check.yml": ["0 4 * * *"],
+    "tests.yml": [],  # PR 與 push 到 main 時跑測試，沒有排程
     "weekly_homework.yml": ["0 1 * * 1"],
     "weekly_quiz.yml": ["0 2 * * 0"],
     "weekly_review.yml": ["0 12 * * 0"],

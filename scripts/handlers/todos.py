@@ -8,14 +8,47 @@ from datetime import datetime, timedelta
 from goal_tracker import TW_TZ, add_todo, get_todos, complete_todo_by_content
 
 
-def _parse_reminder_date(s: str) -> str | None:
-    today = datetime.now(TW_TZ).date()
+class ReminderDatePassed(ValueError):
+    """日期看得懂，但已經過了（例如週三說「這週一」）。"""
+
+
+_WEEKDAY_NUM = {"一": 0, "二": 1, "三": 2, "四": 3, "五": 4, "六": 5, "日": 6, "天": 6}
+_WEEKDAY_WORD = r'(?:下下|下|這|本)?(?:週|周|星期|禮拜)[一二三四五六日天]'
+_DATE_WORD = rf'大後天|今天|明天|後天|明日|{_WEEKDAY_WORD}'
+_DATE_HINT = "支援：今天/明天/後天/大後天/週五/這週五/下週五/下下週五/6月5日/6/5"
+
+
+def _parse_reminder_date(s: str, now: datetime | None = None) -> str | None:
+    """回傳 YYYY-MM-DD（goal_tracker 用字串比較日期，格式不能變）。
+
+    星期規則：單說「週五」= 今天起最近的週五（今天就是週五則算今天）；
+    「這週五」= 本週（週一到週日）的週五，已過則丟 ReminderDatePassed；
+    「下週五」= 下一週的週五；「下下週五」= 再下一週。
+    """
+    today = (now or datetime.now(TW_TZ)).date()
     if s in ["今天"]:
         return today.strftime("%Y-%m-%d")
     if s in ["明天", "明日"]:
         return (today + timedelta(days=1)).strftime("%Y-%m-%d")
     if s in ["後天"]:
         return (today + timedelta(days=2)).strftime("%Y-%m-%d")
+    if s in ["大後天"]:
+        return (today + timedelta(days=3)).strftime("%Y-%m-%d")
+    m = re.match(r'^(下下|下|這|本|)(?:週|周|星期|禮拜)([一二三四五六日天])$', s)
+    if m:
+        prefix, target = m.group(1), _WEEKDAY_NUM[m.group(2)]
+        monday = today - timedelta(days=today.weekday())
+        if prefix == "":
+            t = today + timedelta(days=(target - today.weekday()) % 7)
+        elif prefix in ("這", "本"):
+            t = monday + timedelta(days=target)
+            if t < today:
+                raise ReminderDatePassed(s)
+        elif prefix == "下":
+            t = monday + timedelta(days=7 + target)
+        else:
+            t = monday + timedelta(days=14 + target)
+        return t.strftime("%Y-%m-%d")
     m = re.match(r'^(\d{1,2})[/月](\d{1,2})日?$', s)
     if m:
         try:
@@ -33,49 +66,103 @@ def _parse_reminder_date(s: str) -> str | None:
 _TIME_EXPR = r'(?:今晚|今天晚上|晚上|早上|上午|下午|中午|凌晨|傍晚)(?:\d+|[零一二三四五六七八九十百]+)點\S*'
 
 
-def _extract_reminder(text: str) -> tuple | None:
-    """Parse reminder text, supporting with or without spaces."""
+_CN_DIGIT = {"零": 0, "一": 1, "二": 2, "兩": 2, "三": 3, "四": 4, "五": 5,
+             "六": 6, "七": 7, "八": 8, "九": 9}
+
+
+def _cn_int(t: str) -> int | None:
+    if t.isdigit():
+        return int(t)
+    if t == "十":
+        return 10
+    if "十" in t:
+        left, _, right = t.partition("十")
+        tens = _CN_DIGIT.get(left, 1) if left else 1
+        ones = _CN_DIGIT.get(right, 0) if right else 0
+        return tens * 10 + ones
+    return _CN_DIGIT.get(t)
+
+
+def _time_passed_today(time_text: str, now: datetime) -> bool:
+    """「晚上九點半」這類只有時段的提醒，今天這個時間是否已過。看不懂就當沒過。"""
+    m = re.match(r'^(今晚|今天晚上|晚上|早上|上午|下午|中午|凌晨|傍晚)'
+                 r'(\d+|[零一二三四五六七八九十百兩]+)點(半|\d+分?|[零一二三四五六七八九十]+分)?', time_text)
+    if not m:
+        return False
+    hour = _cn_int(m.group(2))
+    if hour is None or hour > 24:
+        return False
+    minute = 0
+    if m.group(3):
+        minute = 30 if m.group(3) == "半" else _cn_int(m.group(3).rstrip("分")) or 0
+    word = m.group(1)
+    if word in ("凌晨", "早上", "上午"):
+        hour = 0 if hour == 12 else hour
+    elif word == "中午":
+        hour = hour + 12 if hour < 11 else hour
+    elif hour < 12:
+        hour += 12
+    elif hour == 12 and word != "下午":
+        hour = 0
+    return (hour % 24, minute) < (now.hour, now.minute)
+
+
+def _extract_reminder_ex(text: str) -> tuple | None:
+    """同 _extract_reminder，另外多回傳一個旗標：True = 只給了時段、沒給日期。"""
     # Pattern 1: 提醒我 明天 交報告 / 提醒我明天交報告
     # re.DOTALL：提醒內容可以有多行，不加的話只會留下第一行
-    m = re.match(r'^提醒我\s*(今天|明天|後天|明日)\s*(.*)', text, re.DOTALL)
+    m = re.match(rf'^提醒我\s*({_DATE_WORD})\s*(.*)', text, re.DOTALL)
     if m:
-        return (None, m.group(1), m.group(2).strip())
+        return (None, m.group(1), m.group(2).strip(), False)
     m = re.match(r'^提醒我\s*(\d{1,2}[/月]\d{1,2}日?)\s*(.*)', text, re.DOTALL)
     if m:
-        return (None, m.group(1), m.group(2).strip())
+        return (None, m.group(1), m.group(2).strip(), False)
     # Pattern 1b: 提醒我 晚上九點半 做事 → 今天
     m = re.match(rf'^提醒我\s*({_TIME_EXPR})\s*(.*)', text, re.DOTALL)
     if m:
         content = f"{m.group(1)} {m.group(2)}".strip()
-        return (None, "今天", content)
+        return (None, "今天", content, True)
     # Pattern 2: 提醒 太后 明天 交報告 / 提醒太后明天交報告
-    m = re.match(r'^提醒\s*(\S+?)\s*(今天|明天|後天|明日)\s*(.*)', text, re.DOTALL)
+    m = re.match(rf'^提醒\s*(\S+?)\s*({_DATE_WORD})\s*(.*)', text, re.DOTALL)
     if m:
-        return (m.group(1), m.group(2), m.group(3).strip())
+        return (m.group(1), m.group(2), m.group(3).strip(), False)
     m = re.match(r'^提醒\s*(\S+?)\s*(\d{1,2}[/月]\d{1,2}日?)\s*(.*)', text, re.DOTALL)
     if m:
-        return (m.group(1), m.group(2), m.group(3).strip())
+        return (m.group(1), m.group(2), m.group(3).strip(), False)
     # Pattern 2b: 提醒 爸爸 晚上九點半 做事 → 今天
     m = re.match(rf'^提醒\s*(\S+?)\s*({_TIME_EXPR})\s*(.*)', text, re.DOTALL)
     if m:
         content = f"{m.group(2)} {m.group(3)}".strip()
-        return (m.group(1), "今天", content)
+        return (m.group(1), "今天", content, True)
     return None
 
 
+def _extract_reminder(text: str) -> tuple | None:
+    """Parse reminder text, supporting with or without spaces."""
+    r = _extract_reminder_ex(text)
+    return r[:3] if r else None
+
+
 def handle_add_todo(member: str, text: str) -> str:
-    parsed = _extract_reminder(text)
+    parsed = _extract_reminder_ex(text)
     if not parsed:
-        return "格式：提醒 [人名] [日期] [事項]\n或：提醒我 明天 要做XXX\n日期支援：今天/明天/後天/6/5"
-    target, date_s, content = parsed
+        return f"格式：提醒 [人名] [日期] [事項]\n或：提醒我 明天 要做XXX\n日期{_DATE_HINT}"
+    target, date_s, content, time_only = parsed
     if target is None:
         target = member or "你"
     if not content.strip():
         return "請加上提醒內容！\n例：提醒我明天 交報告"
 
-    date_str = _parse_reminder_date(date_s)
+    now = datetime.now(TW_TZ)
+    # 只說「凌晨三點」而今天這個時間已過 → 記成明天（內容仍保留原時間字樣）
+    if time_only and _time_passed_today(content, now):
+        date_s = "明天"
+    try:
+        date_str = _parse_reminder_date(date_s, now)
+    except ReminderDatePassed:
+        return f"「{date_s}」已經過了，要不要改成下週或指定日期？\n{_DATE_HINT}"
     if not date_str:
-        return f"看不懂日期「{date_s}」\n支援：今天/明天/後天/6月5日/6/5"
+        return f"看不懂日期「{date_s}」\n{_DATE_HINT}"
 
     ok = add_todo(target, date_str, content, member or "")
     if not ok:

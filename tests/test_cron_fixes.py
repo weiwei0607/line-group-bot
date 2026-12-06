@@ -28,6 +28,8 @@ import evening_greeting  # noqa: E402
 
 TW = goal_tracker.TW_TZ
 UID = "U" + "ab12" * 8
+# weekly_review 只在週日（台北）推；用固定時鐘，測試不依賴今天星期幾
+SUNDAY_20 = datetime(2026, 11, 22, 20, 0, tzinfo=TW)
 
 
 class _Unavailable(Exception):
@@ -66,6 +68,10 @@ class PatchMixin:
 class SheetsPreflightTest(PatchMixin, unittest.TestCase):
     def test_weekly_review_sheets_unavailable_pushes_nothing_exit_1(self):
         pre = self.patch_preflight(fail=True)
+        self.patch(weekly_review, "_now", return_value=SUNDAY_20)
+        # 標記是 strict 讀取、寫入失敗會重試；測試環境沒有 GOAL_SHEET_ID，不 mock 會被當成失敗
+        self.patch(goal_tracker, "get_setting", return_value=None)
+        self.patch(goal_tracker, "set_setting", return_value=True)
         send = self.patch(weekly_review, "send_line_message", return_value=True)
         self.patch(weekly_review, "call_gemini", return_value=None)
         for name in ("get_goals", "get_checkin_stats", "get_checkin_log", "get_completed_goals"):
@@ -207,6 +213,10 @@ class StrictReadTest(PatchMixin, unittest.TestCase):
 
     def _weekly_setup(self):
         self.patch_preflight()
+        self.patch(weekly_review, "_now", return_value=SUNDAY_20)
+        # 標記是 strict 讀取、寫入失敗會重試；測試環境沒有 GOAL_SHEET_ID，不 mock 會被當成失敗
+        self.patch(goal_tracker, "get_setting", return_value=None)
+        self.patch(goal_tracker, "set_setting", return_value=True)
         self.patch(weekly_review, "get_cycle_info", return_value=("2026-11-21", 2, 10))
         self.readers = {
             name: self.patch(weekly_review, name, return_value={})
@@ -252,15 +262,17 @@ class GoalReminderPushFailureTest(PatchMixin, unittest.TestCase):
         self.assertEqual(cm.exception.code, 1)
         self.set_setting.assert_not_called()
 
-    def test_goal_reminder_todo_push_rejected_exit_1_no_marker(self):
-        # 打卡提醒成功，但待辦提醒被拒
+    def test_goal_reminder_todo_push_rejected_partial_exit_0_with_marker(self):
+        # 打卡提醒成功，但待辦提醒被拒：已有一則送進群組，寫標記、exit 0，
+        # 否則排程重試會把打卡提醒再推一次（只有一則都沒送出才 exit 1）
         self.patch(goal_reminder, "get_overdue_todos",
                    return_value=[{"member": "毛毛", "content": "繳費"}])
         self.patch(goal_reminder, "send_line_message", side_effect=[True, False])
-        with self.assertRaises(SystemExit) as cm:
-            quiet(goal_reminder.main)
-        self.assertEqual(cm.exception.code, 1)
-        self.set_setting.assert_not_called()
+        alert = self.patch(goal_reminder, "send_telegram_alert")
+        out = quiet(goal_reminder.main)
+        self.assertIn("1/2 LINE push(es) failed", out)
+        self.set_setting.assert_called_once_with("goal_reminder_last_run", "2026-11-23")
+        alert.assert_called_once()
 
     def test_goal_reminder_push_ok_writes_marker(self):
         send = self.patch(goal_reminder, "send_line_message", return_value=True)
@@ -278,6 +290,10 @@ class GoalReminderPushFailureTest(PatchMixin, unittest.TestCase):
 class OtherScriptsPushFailureTest(PatchMixin, unittest.TestCase):
     def _weekly_setup(self):
         self.patch_preflight()
+        self.patch(weekly_review, "_now", return_value=SUNDAY_20)
+        # 標記是 strict 讀取、寫入失敗會重試；測試環境沒有 GOAL_SHEET_ID，不 mock 會被當成失敗
+        self.patch(goal_tracker, "get_setting", return_value=None)
+        self.patch(goal_tracker, "set_setting", return_value=True)
         self.patch(weekly_review, "call_gemini", return_value=None)
         self.patch(weekly_review, "get_cycle_info", return_value=("2026-11-21", 2, 10))
         for name in ("get_goals", "get_checkin_stats", "get_checkin_log", "get_completed_goals"):
@@ -337,6 +353,10 @@ class OtherScriptsPushFailureTest(PatchMixin, unittest.TestCase):
 class WeeklyReviewRateTest(PatchMixin, unittest.TestCase):
     def _run(self, day, goals, log, completed=None):
         self.patch_preflight()
+        self.patch(weekly_review, "_now", return_value=SUNDAY_20)
+        # 標記是 strict 讀取、寫入失敗會重試；測試環境沒有 GOAL_SHEET_ID，不 mock 會被當成失敗
+        self.patch(goal_tracker, "get_setting", return_value=None)
+        self.patch(goal_tracker, "set_setting", return_value=True)
         self.patch(weekly_review, "get_cycle_info", return_value=("2026-11-21", day, 10))
         self.patch(weekly_review, "get_goals", return_value=goals)
         self.patch(weekly_review, "get_checkin_log", return_value=log)
@@ -452,7 +472,7 @@ class SilenceCheckTest(PatchMixin, unittest.TestCase):
         self.patch(silence_check, "get_last_activity", side_effect=lambda: self.last)
         self.patch(silence_check, "call_gemini", return_value=None)
         self.patch(goal_tracker, "get_setting",
-                   side_effect=lambda k, default=None: self.settings.get(k, default))
+                   side_effect=lambda k, default=None, strict=False: self.settings.get(k, default))
 
         def _set(k, v):
             self.settings[k] = v

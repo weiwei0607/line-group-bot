@@ -16,6 +16,12 @@ _write_lock = threading.RLock()  # 可重入：_maybe_cleanup() 會在持鎖時�
 _TW_TZ = timezone(timedelta(hours=8))  # cron 的「今天」以台北為準（Render 主機是 UTC）
 
 
+def _utc_ts(delta_seconds: float = 0) -> str:
+    """UTC、SQLite CURRENT_TIMESTAMP 的格式（空白分隔）。
+    isoformat 的 'T' 在字串比較時永遠大於空白，同一天的列會被當成過期。"""
+    return (datetime.now(timezone.utc) + timedelta(seconds=delta_seconds)).strftime("%Y-%m-%d %H:%M:%S")
+
+
 def _conn():
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     conn.execute("PRAGMA journal_mode=WAL")
@@ -111,12 +117,12 @@ def _maybe_cleanup():
     try:
         with _write_lock, _conn() as c:
             # Old cron_log entries (> 90 days)
-            cutoff = (datetime.now() - timedelta(days=90)).strftime("%Y-%m-%d")
+            cutoff = (datetime.now(_TW_TZ) - timedelta(days=90)).strftime("%Y-%m-%d")
             c.execute("DELETE FROM cron_log WHERE run_date <= ?", (cutoff,))
             # Old webhook_dedup entries (> 1 hour)
             c.execute(
                 "DELETE FROM webhook_dedup WHERE created_at <= ?",
-                ((datetime.now() - timedelta(hours=1)).isoformat(),),
+                (_utc_ts(-3600),),
             )
             c.commit()
     except sqlite3.Error as exc:
@@ -188,19 +194,20 @@ def webhook_seen(dedup_key: str, ttl_seconds: int = 300) -> bool:
         with _conn() as c:
             row = c.execute(
                 "SELECT 1 FROM webhook_dedup WHERE dedup_key = ? AND created_at > ?",
-                (dedup_key, (datetime.now() - timedelta(seconds=ttl_seconds)).isoformat()),
+                (dedup_key, _utc_ts(-ttl_seconds)),
             ).fetchone()
             if row:
                 return True
+            now_ts = _utc_ts()
             c.execute(
-                "INSERT INTO webhook_dedup (dedup_key) VALUES (?) "
-                "ON CONFLICT(dedup_key) DO UPDATE SET created_at=CURRENT_TIMESTAMP",
-                (dedup_key,),
+                "INSERT INTO webhook_dedup (dedup_key, created_at) VALUES (?, ?) "
+                "ON CONFLICT(dedup_key) DO UPDATE SET created_at=excluded.created_at",
+                (dedup_key, now_ts),
             )
             # Cleanup old keys
             c.execute(
                 "DELETE FROM webhook_dedup WHERE created_at <= ?",
-                ((datetime.now() - timedelta(seconds=ttl_seconds * 2)).isoformat(),),
+                (_utc_ts(-ttl_seconds * 2),),
             )
             c.commit()
             _maybe_cleanup()
@@ -262,7 +269,7 @@ def webhook_cleanup(ttl_seconds: int = 600) -> None:
         with _write_lock, _conn() as c:
             c.execute(
                 "DELETE FROM webhook_dedup WHERE created_at <= ?",
-                ((datetime.now() - timedelta(seconds=ttl_seconds)).isoformat(),),
+                (_utc_ts(-ttl_seconds),),
             )
             c.commit()
     except sqlite3.Error as exc:

@@ -61,7 +61,7 @@ _DAY_WORD_PATTERN = "|".join(_DAY_WORDS)
 
 # 「天」後面接「氣」是「這禮拜天氣」的天氣，不是禮拜天（「禮拜天氣溫」例外）
 _WEEKDAY_RE = re.compile(
-    r"(下個?)?(?:星期|禮拜|礼拜|拜|週|周)([一二三四五六日1234567]|天(?!氣(?!溫)))"
+    r"(下下個?|下個?|這個?|本|上個?)?(?:星期|禮拜|礼拜|拜|週|周)([一二三四五六日1234567]|天(?!氣(?!溫)))"
 )
 
 # _extract_city 找城市前要先拿掉的日期／時段詞
@@ -112,17 +112,18 @@ def _parse_date_offset(text: str, anywhere: bool = False) -> tuple[int, str] | N
         target = weekday_map.get(day_char)
         if target is not None:
             today = datetime.now(TW_TZ).weekday()
-            diff = (target - today) % 7
-            is_next = bool(m.group(1))
-            if is_next:
-                # 下一個日曆週的那天：先走到下週一，再加到星期X。
-                # 不能用 diff + 7，那樣永遠 >= 7，週日問「下星期一」也會被說超出範圍
-                offset = (7 - today) + target
+            scope = m.group(1) or ""
+            if not scope:
+                # 單講星期X＝今天起最近的那天（含今天）
+                offset = (target - today) % 7
             else:
-                offset = diff
-            name = _WEEKDAY_NAMES[target]
-            desc = f"{'下週' if is_next else '本週'}星期{name}"
-            return (offset, desc)
+                # 一週從星期一算：這週X可能已經過了（負數，由呼叫端拒絕），下週X先走到下週一再加
+                weeks = 2 if scope.startswith("下下") else 1 if scope.startswith("下") else -1 if scope.startswith("上") else 0
+                offset = target - today + 7 * weeks
+            # 標籤依實際落在哪一週：週日問「星期五」是下週五，不能寫本週
+            week = (today + offset) // 7
+            label = {-1: "上週", 0: "本週", 1: "下週", 2: "下下週"}.get(week, "")
+            return (offset, f"{label}星期{_WEEKDAY_NAMES[target]}")
     return None
 
 
@@ -1044,6 +1045,13 @@ def get_weather_v2(text: str) -> str:
     date_result = _parse_date_offset(text, anywhere=True)
     if date_result:
         offset, desc = date_result
+        # 「這週X」這週已經過了：天氣不會是在問過去，改查下一個X（解析器照舊回負數，
+        # 因為「這週X」的定義是本週那天；上週X 標籤是「上週」，不會進來）
+        if offset < 0 and desc.startswith("本週"):
+            offset += 7
+            desc = "下週" + desc[2:]
+        if offset < 0:
+            return f"❌ {desc}已經過了，天氣預報只能查今天起7天內喔"
         if offset >= 7:
             return f"❌ {desc} 超出7天預報範圍，目前只能查未來7天喔"
 

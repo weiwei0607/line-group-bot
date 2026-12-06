@@ -20,6 +20,9 @@ _CREDENTIAL_PREFIXES = ("TELEGRAM_", "LINE_", "GOOGLE_", "MEMORY_")
 for _key in [k for k in os.environ if k.startswith(_CREDENTIAL_PREFIXES)]:
     del os.environ[_key]
 
+# 測試打 /callback、/ping 時不該在背景真的跑排程；要測排程的測試自己把它打開
+os.environ.setdefault("DISABLE_TICK_SCHEDULER", "1")
+
 _missing_db_vars = [k for k in ("STATE_DB_PATH", "TTS_DB_PATH") if not os.environ.get(k)]
 if _missing_db_vars:
     _tmp_dir = tempfile.mkdtemp(prefix="line_group_bot_test_")

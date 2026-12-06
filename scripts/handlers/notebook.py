@@ -200,7 +200,7 @@ def handle_notebook_command(reply_token: str, text: str, member: str, reply_fn) 
         reply_fn(reply_token, "\n".join(lines))
         return True
 
-    m = re.match(r"^(?:記事|筆記)\s+(.+)", text)
+    m = re.match(r"^(?:記事|筆記)\s+(.+)", text, re.DOTALL)
     if m:
         rest = m.group(1)
         parts = rest.split(None, 1)

@@ -138,10 +138,16 @@ class GeminiTests(unittest.TestCase):
         self.assertIn("P", g.call_args.args[0])
 
     def test_call_ai_deadline_skips_gemini(self):
+        # 時鐘值用完後維持最後一個值（Python 3.11 的 logging 也會呼叫 time.time）
         times = iter([0, 19])
+        last = [19]
+
+        def clock():
+            last[0] = next(times, last[0])
+            return last[0]
         with mock.patch.object(utils, "call_groq", return_value=None), \
                 mock.patch.object(utils, "call_gemini") as g, \
-                mock.patch.object(utils._time, "time", side_effect=lambda: next(times)):
+                mock.patch.object(utils._time, "time", side_effect=clock):
             self.assertIsNone(utils.call_ai("P"))
         g.assert_not_called()
 

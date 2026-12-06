@@ -1,7 +1,9 @@
 name: Keep Alive
 
-# 每 5 分鐘打一次輕量的 /ping（只回 ok，不碰 LINE／Sheets），避免 Render 免費方案休眠。
-# GitHub 排程是盡力而為，偶爾會延遲；建議另外用 UptimeRobot 之類打同一個 /ping 互為備援。
+# GitHub 排程是盡力而為，實測這個 workflow 一天只會跑幾次，不是真的每 5 分鐘一次。
+# 所以它只是「tick 來源之一」，不是 keep-alive：真正的保活與排程觸發，
+# 請另外用外部 uptime 服務每 5 分鐘打 /ping（做法見 README「排程怎麼運作」）。
+# 每次跑到會先打 /ping，再順手打 /cron/tick（要有 CRON_SECRET，沒設就略過）。
 on:
   schedule:
     - cron: '4,9,14,19,24,29,34,39,44,49,54,59 * * * *'
@@ -17,6 +19,22 @@ jobs:
         run: |
           if [ -z "$RENDER_APP_URL" ]; then echo "RENDER_APP_URL secret not set"; exit 1; fi
           # 休眠中喚醒要 30-60 秒，所以 timeout 給長一點；失敗會在 log 留下 HTTP 狀態
-          curl -sS --max-time 90 --retry 2 --retry-delay 5 -o /dev/null \
+          # 用 -s 不加 -S：連線失敗時 curl 的錯誤訊息會帶主機名，這個 repo 的 log 是公開的
+          curl -s --max-time 90 --retry 2 --retry-delay 5 -o /dev/null \
             -w "ping status=%{http_code} time=%{time_total}s\n" "$RENDER_APP_URL/ping" \
             || echo "ping failed (non-fatal)"
+      - name: Cron tick
+        env:
+          RENDER_APP_URL: ${{ secrets.RENDER_APP_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          # 非致命：沒設 CRON_SECRET 或呼叫失敗都不讓 job 失敗；只印 HTTP 狀態，不印回應內容與密鑰
+          if [ -z "$RENDER_APP_URL" ] || [ -z "$CRON_SECRET" ]; then
+            echo "tick skipped (RENDER_APP_URL or CRON_SECRET not set)"
+            exit 0
+          fi
+          curl -s --max-time 90 -o /dev/null \
+            -H "Authorization: Bearer $CRON_SECRET" \
+            -w "tick status=%{http_code}\n" "$RENDER_APP_URL/cron/tick" \
+            || echo "tick failed (non-fatal)"
+          exit 0

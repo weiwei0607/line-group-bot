@@ -35,5 +35,9 @@ services:
         sync: false
       - key: OWM_API_KEY
         sync: false
+      # /daily_push 與 /cron/tick 都要帶這組密鑰（Authorization: Bearer <CRON_SECRET>）
       - key: CRON_SECRET
         sync: false
+      # 選填：設成 1 可關閉 tick 排程（LINE 訊息、/ping、/cron/tick 都不再觸發排程工作）
+      # - key: DISABLE_TICK_SCHEDULER
+      #   value: "1"
