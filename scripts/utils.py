@@ -5,8 +5,11 @@ LINE Group Bot — Shared utilities.
 
 import os
 import re
+import uuid
 import requests
 import logging
+
+from shared.alerts import scrub_secrets as _scrub_secrets
 
 # ─── Input sanitization ───────────────────────────────────
 
@@ -55,7 +58,7 @@ def alert_once(key: str, msg: str, cooldown: int = ALERT_COOLDOWN) -> bool:
         if last is not None and now - last < cooldown:
             return False
         _alert_last[key] = now
-    send_telegram_alert(msg)
+    send_telegram_alert(_scrub_secrets(msg))
     return True
 
 
@@ -280,22 +283,32 @@ def send_line_message(text: str, group_id: str | None = None, mentions: list | N
     msg = {"type": "text", "text": text}
     if mentions:
         msg["mention"] = {"mentionees": mentions}
-    try:
-        resp = _retry_http(
-            lambda: requests.post(
-                "https://api.line.me/v2/bot/message/push",
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "Content-Type": "application/json",
-                },
-                json={"to": gid, "messages": [msg]},
-                timeout=10,
-            )
+    # 同一則推播的每次重試都帶同一把 retry key：第一次其實已送達（只是逾時）時，
+    # LINE 不會再送一次，而是回 409
+    retry_key = str(uuid.uuid4())
+    attempts = [0]
+
+    def _post():
+        attempts[0] += 1
+        return requests.post(
+            "https://api.line.me/v2/bot/message/push",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+                "X-Line-Retry-Key": retry_key,
+            },
+            json={"to": gid, "messages": [msg]},
+            timeout=10,
         )
+
+    try:
+        resp = _retry_http(_post)
     except Exception as exc:
         logging.error("send_line_message failed: %s", type(exc).__name__)
         return False
-    if resp is None or not resp.ok:
+    if resp is not None and resp.status_code == 409 and attempts[0] > 1:
+        logging.warning("send_line_message: 409 on retry %s, first attempt was accepted", attempts[0])
+    elif resp is None or not resp.ok:
         logging.error("send_line_message failed: HTTP %s body=%s",
                       getattr(resp, "status_code", None), (getattr(resp, "text", "") or "")[:200])
         return False
@@ -320,5 +333,5 @@ from shared.alerts import send_telegram_alert as _send_telegram_alert_raw
 
 
 def send_telegram_alert(msg: str) -> None:
-    """發送 Telegram 告警給管理員"""
-    return _send_telegram_alert_raw(msg, prefix="🚨 Bot Alert")
+    """發送 Telegram 告警給管理員（先遮掉 URL query、金鑰、token）"""
+    return _send_telegram_alert_raw(_scrub_secrets(msg), prefix="🚨 Bot Alert")
