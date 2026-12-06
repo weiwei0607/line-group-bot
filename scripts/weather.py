@@ -438,37 +438,90 @@ def get_exchange_rate(text):
 
 # ─── Countdown ────────────────────────────────────────────
 
+# 點分隔的「3.5」後面接單位就是數量，不是 3/5
+_CD_UNIT_RE = re.compile(
+    r'\s*(?:小時|鐘頭|分鐘|分|秒|公斤|公里|公分|公尺|公升|斤|kg|km|cm|%|％|倍|元|塊|萬|千|百|歲|年|個月|週|周|天|次|杯|度|折|趴|小)',
+    re.IGNORECASE)
+
+
+def _cd_is_decimal(text, match):
+    """點分隔、沒有年份的「月.日」是不是其實是小數。"""
+    before, after = text[:match.start()], text[match.end():]
+    m, d = int(match.group(1)), int(match.group(2))
+    if re.search(r'[\d.]$', before) or re.match(r'[\d.]', after):
+        return True  # 55.5 的一部分、1.2.3 版本號
+    if not (1 <= m <= 12 and 1 <= d <= 31):
+        return True
+    if _CD_UNIT_RE.match(after):
+        return True
+    # 個位數的「1.5」最常是小數：要明講「倒數 1.5」或緊接「還有幾天／號／日」才當日期
+    if len(match.group(2)) == 1:
+        return not (re.search(r'倒數\s*$', before) or re.match(r'\s*(?:還有幾天|[日號])', after))
+    return False
+
+
+def _next_feb29(today):
+    from datetime import date as date_type
+    year = today.year
+    while True:
+        try:
+            nxt = date_type(year, 2, 29)
+            if nxt >= today:
+                return nxt
+        except ValueError:
+            pass
+        year += 1
+
+
 def handle_countdown(text):
+    """回倒數文字；句子裡的數字其實是小數（「體重還有幾天能減到55.5」）且不是「倒數」開頭時回 None（不回話）。"""
     from datetime import date as date_type
     from goal_tracker import _now, TW_TZ
     now = _now()
 
-    patterns = [
-        (r'(\d{4})[/\-.](\d{1,2})[/\-.](\d{1,2})', 3),
-        (r'(\d{1,2})[/\-.](\d{1,2})', 2),
-    ]
     target = None
     label = ""
-    for pattern, groups in patterns:
-        match = re.search(pattern, text)
-        if match:
-            g = match.groups()
+    no_leap_year = None
+    saw_decimal = False
+    match = re.search(r'(\d{4})[/\-.](\d{1,2})[/\-.](\d{1,2})', text)
+    if match:
+        g = match.groups()
+        try:
+            target = date_type(int(g[0]), int(g[1]), int(g[2]))
+            label = f"{g[1]}/{g[2]}"
+        except ValueError:
+            if (int(g[1]), int(g[2])) == (2, 29):
+                no_leap_year = int(g[0])
+    else:
+        for match in re.finditer(r'(\d{1,2})([/\-.])(\d{1,2})', text):
+            match_md = re.match(r'(\d{1,2})[/\-.](\d{1,2})', match.group(0))
+            if match.group(2) == "." and _cd_is_decimal(text, _Shifted(match_md, match.start())):
+                saw_decimal = True
+                continue
+            g = (match.group(1), match.group(3))
+            y = now.year
+            m, d = int(g[0]), int(g[1])
             try:
-                if groups == 3:
-                    target = date_type(int(g[0]), int(g[1]), int(g[2]))
-                    label = f"{g[1]}/{g[2]}"
-                else:
-                    y = now.year
-                    m, d = int(g[0]), int(g[1])
-                    target = date_type(y, m, d)
-                    if target < now.date():
-                        target = date_type(y + 1, m, d)
-                    label = f"{m}/{d}"
+                target = date_type(y, m, d)
+                if target < now.date():
+                    target = date_type(y + 1, m, d)
+                label = f"{m}/{d}"
             except ValueError:
-                pass
+                if (m, d) == (2, 29):
+                    # 今年 2/29 不存在，或閏年的 2/29 已過、明年沒有
+                    no_leap_year = y if (now.month, now.day) <= (2, 29) else y + 1
             break
 
+    if no_leap_year is not None:
+        nxt = _next_feb29(now.date())
+        days = (nxt - now.date()).days
+        wd = "一二三四五六日"[nxt.weekday()]
+        return (f"{no_leap_year}年沒有 2/29（不是閏年），下一個 2/29 是 "
+                f"{nxt.year}年{nxt.month}月{nxt.day}日 星期{wd}，還有 {days} 天 📅")
+
     if not target:
+        if saw_decimal and not re.match(r'\s*(?:@?小棉襖[\s,，:：]*)?倒數', text):
+            return None
         return "格式：倒數 2026/12/25 或 倒數 12/25"
 
     days = (target - now.date()).days
