@@ -10,6 +10,7 @@
 import os
 import sys
 import logging
+import time
 from datetime import datetime, timedelta, timezone
 import goal_tracker
 from goal_tracker import (
@@ -18,7 +19,7 @@ from goal_tracker import (
     get_todos_by_date, get_overdue_todos, TW_TZ,
     get_user_id_by_nickname, _now,
 )
-from utils import send_line_message
+from utils import send_line_message, send_telegram_alert
 from config import MEMBERS
 
 
@@ -268,14 +269,42 @@ def _taipei(now):
     return now.astimezone(TW_TZ)
 
 
-def _read_marker(key, today):
-    """讀今天的執行標記。get_setting 讀取失敗會回 None（看起來像「還沒跑」，接著就會重複推播），
-    所以不是今天時先用 sheets_preflight 確認讀得到、再讀一次；讀不到就丟 SheetsUnavailable。"""
-    value = goal_tracker.get_setting(key)
-    if value == today:
-        return value
-    goal_tracker.sheets_preflight()
-    return goal_tracker.get_setting(key)
+def _read_marker(key):
+    """讀今天的執行標記，strict：讀不到就丟 SheetsUnavailable，不能當成「還沒跑」再推一次。"""
+    return goal_tracker.get_setting(key, strict=True)
+
+
+# 測試可以 patch 掉；標記寫入重試之間的等待（3 次嘗試共等 4 秒）
+_sleep = time.sleep
+MARKER_WRITE_TRIES = 3
+MARKER_RETRY_PAUSE = 2
+
+
+def _save_markers(job, pairs):
+    """推播成功後寫標記。寫入失敗重試幾次，仍失敗就告警一次、照樣算成功：
+    訊息已經送出，這時丟例外會讓排程重試而重送。"""
+    failed = []
+    for key, value in pairs:
+        for attempt in range(MARKER_WRITE_TRIES):
+            if goal_tracker.set_setting(key, value):
+                break
+            if attempt < MARKER_WRITE_TRIES - 1:
+                _sleep(MARKER_RETRY_PAUSE)
+        else:
+            failed.append(key)
+    if failed:
+        logging.error("%s: sent but marker not saved (%s)", job, ", ".join(failed))
+        print(f"{job}: sent but marker not saved ({', '.join(failed)}); may resend after a restart")
+        _alert(f"排程工作 {job}：已送出，但今天的執行標記存不進 Sheets，重啟後可能重送")
+    return not failed
+
+
+def _alert(msg):
+    # 告警失敗不能影響已經送出的結果
+    try:
+        send_telegram_alert(msg)
+    except Exception as exc:
+        logging.warning("alert failed: %s", type(exc).__name__)
 
 
 def run(now=None) -> str:
@@ -292,9 +321,10 @@ def run(now=None) -> str:
     # 讀取失敗時非 strict 的讀取會回空 dict，看起來就像「大家都沒設目標／沒打卡」。
     # 所以先確認讀得到，並把所有訊息組好之後才開始推；任何一次讀取失敗就整包不發、不寫 last_run
     try:
-        if _read_marker("goal_reminder_last_run", today) == today:
+        if _read_marker("goal_reminder_last_run") == today:
             print(f"goal_reminder already ran on {today}, skipping.")
             return "already"
+        goal_tracker.sheets_preflight()
         cycle_id, day, total = get_cycle_info(now)
         messages, sent = build_run_messages(cycle_id, day, total, now=now)
     except goal_tracker.SheetsUnavailable as exc:
@@ -308,14 +338,21 @@ def run(now=None) -> str:
             results.append(send_line_message(text, mentions=mentions))
 
     failed = sum(1 for r in results if r is False)
-    if failed:
-        # 不寫 last_run，修好後同一天還能重跑
+    if failed and failed == len(results):
+        # 一則都沒送出：不寫 last_run，讓排程重試
         raise GoalReminderError(
             f"Day {day}/{total}: {failed}/{len(results)} LINE push(es) failed (attempted {sent})")
 
-    print(f"Day {day}/{total}: sent {sent}")
+    if failed:
+        # 部分送出：照樣寫 last_run。重試整包會把已送出的再推一次到群組
+        line = f"Day {day}/{total}: {failed}/{len(results)} LINE push(es) failed (attempted {sent})"
+        print(line)
+        logging.error("[goal_reminder] %s", line)
+        _alert(f"排程工作 goal_reminder：{failed}/{len(results)} 則 LINE 推播失敗，其餘已送出，今天不再重試")
+    else:
+        print(f"Day {day}/{total}: sent {sent}")
 
-    goal_tracker.set_setting("goal_reminder_last_run", today)
+    _save_markers("goal_reminder", [("goal_reminder_last_run", today)])
     return "sent"
 
 

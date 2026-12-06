@@ -70,11 +70,9 @@ def run_script(filename, gemini=None, telegram=None, last_run=None, env=None):
     # 用假的 goal_tracker，避免碰到真實 Sheets（也不受其他檔案變動影響）
     fake_gt = types.ModuleType("goal_tracker")
     fake_gt.TW_TZ = TW_TZ
-    fake_gt.get_setting = lambda key, default=None: last_run
+    fake_gt.get_setting = lambda key, default=None, strict=False: last_run
     fake_gt.set_setting = lambda key, value: written.append((key, value)) or True
-    # 標記不是今天時 run() 會先 preflight 確認 Sheets 讀得到
     fake_gt.SheetsUnavailable = type("SheetsUnavailable", (Exception,), {})
-    fake_gt.sheets_preflight = lambda: None
 
     full_env = {
         "TELEGRAM_BOT_TOKEN": TG_TOKEN,

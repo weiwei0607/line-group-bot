@@ -22,6 +22,8 @@ import silence_check  # noqa: E402
 import weekly_review  # noqa: E402
 import weekly_quiz  # noqa: E402
 import weekly_homework  # noqa: E402
+import utils  # noqa: E402
+import shared.alerts  # noqa: E402
 
 TW = goal_tracker.TW_TZ
 TG_TOKEN = "111:FAKE_TG_TOKEN_xyz"
@@ -68,13 +70,25 @@ class _Base:
         self.events = []
         self.read_fails = False
 
-        def get_setting(key, default=None):
-            # 跟真的 get_setting 一樣：讀取失敗不丟例外，回 default
+        def get_setting(key, default=None, strict=False):
+            # 跟真的 get_setting 一樣：讀取失敗時 strict 丟 SheetsUnavailable，否則回 default
+            self.events.append(("get", key, strict))
             if self.read_fails:
+                if self.read_fails is not True:
+                    self.read_fails -= 1  # 數字：再失敗幾次
+                if strict:
+                    raise goal_tracker.SheetsUnavailable("HTTP 500")
                 return default
             return self.settings.get(key, default)
 
+        self.write_fails = 0  # 數字：接下來幾次寫入失敗（回 False）；True：一直失敗
+
         def set_setting(key, value):
+            if self.write_fails:
+                if self.write_fails is not True:
+                    self.write_fails -= 1
+                self.events.append(("set_failed", key))
+                return False
             self.events.append(("set", key))
             self.settings[key] = value
             return True
@@ -88,9 +102,15 @@ class _Base:
         self.set_setting = self.patch(goal_tracker, "set_setting", side_effect=set_setting)
         self.preflight = self.patch(goal_tracker, "sheets_preflight", side_effect=preflight)
         self.push_ok = True
+        self.sleep = self.patch(self.module, "_sleep")
+        self.alert = self.patch(*self.alert_target())
         self.setup_job()
 
     # 子類別覆寫
+    def alert_target(self):
+        # 用既有的 Telegram 告警 helper（utils.send_telegram_alert，模組裡 import 進來的名字）
+        return self.module, "send_telegram_alert"
+
     def setup_job(self):
         raise NotImplementedError
 
@@ -125,6 +145,59 @@ class _Base:
             self.call(self.now)
         self.assertEqual(self.sends(), [])
         self.set_setting.assert_not_called()
+
+    def test_marker_read_failure_with_marker_set_still_raises(self):
+        # 標記其實已經是今天，但讀不到：絕不能當成「還沒跑」而重送
+        self.settings[self.marker] = self.now.strftime("%Y-%m-%d")
+        self.read_fails = True
+        with self.assertRaises(self.error):
+            self.call(self.now)
+        self.assertEqual(self.sends(), [])
+        self.set_setting.assert_not_called()
+
+    def test_marker_read_fails_once_then_already(self):
+        self.settings[self.marker] = self.now.strftime("%Y-%m-%d")
+        self.read_fails = 1
+        with self.assertRaises(self.error):
+            self.call(self.now)
+        self.assertEqual(self.call(self.now + timedelta(minutes=10)), "already")
+        self.assertEqual(self.sends(), [])
+        self.set_setting.assert_not_called()
+
+    def test_marker_read_is_strict(self):
+        self.call(self.now)
+        marker_reads = [e for e in self.events if e[0] == "get" and e[1] == self.marker]
+        self.assertEqual(marker_reads, [("get", self.marker, True)])
+
+    def test_marker_write_fails_twice_then_succeeds(self):
+        self.write_fails = 2
+        self.assertEqual(self.call(self.now), "sent")
+        self.assertEqual(len(self.sends()), 1)
+        self.assertEqual(self.settings[self.marker], self.now.strftime("%Y-%m-%d"))
+        self.assertEqual(self.sleep.call_count, 2)
+        self.assertLess(sum(c.args[0] for c in self.sleep.call_args_list), 10)
+        self.alert.assert_not_called()
+
+    def test_marker_write_always_fails_still_sent_and_alerts_once(self):
+        self.write_fails = True
+        self.assertEqual(self.call(self.now), "sent")
+        self.assertEqual(len(self.sends()), 1)
+        self.assertNotIn(self.marker, self.settings)
+        self.alert.assert_called_once()
+        msg = self.alert.call_args.args[0]
+        self.assertIn(self.module.__name__, msg)
+        self.assertIn("重送", msg)
+        self.assertLess(sum(c.args[0] for c in self.sleep.call_args_list), 10)
+
+    def test_main_marker_write_failure_exits_0(self):
+        self.write_fails = True
+        self.current = self.now  # silence_check 的假 last_activity 用
+        with mock.patch.object(self.module, "_taipei", return_value=self.now), \
+                contextlib.redirect_stdout(io.StringIO()):
+            try:
+                self.module.main()
+            except SystemExit as e:
+                self.assertIn(e.code, (0, None))
 
     def test_push_failure_raises_and_no_marker(self):
         self.push_ok = False
@@ -218,6 +291,43 @@ class GoalReminderRunTest(_Base, unittest.TestCase):
         self.assertEqual(cycle.call_args.args[0], self.now)
         self.assertEqual(self.todo_dates, ["2026-11-24", "2026-11-23"])
 
+    def _two_messages(self, results):
+        self.patch(goal_reminder, "get_overdue_todos",
+                   return_value=[{"member": "毛毛", "content": "繳費"}])
+        it = iter(results)
+        self.patch(goal_reminder, "send_line_message",
+                   side_effect=lambda *a, **k: self.events.append(("send", next(it))) or self.events[-1][1])
+
+    def test_partial_failure_writes_marker_alerts_once_and_no_resend(self):
+        self._two_messages([True, False])
+        result, out = quiet(goal_reminder.run, self.now)
+        self.assertEqual(result, "sent")
+        self.assertIn("1/2 LINE push(es) failed", out)
+        self.assertEqual(self.settings[self.marker], self.now.strftime("%Y-%m-%d"))
+        self.alert.assert_called_once()
+        msg = self.alert.call_args.args[0]
+        self.assertIn("goal_reminder", msg)
+        self.assertIn("1/2", msg)
+        self.assertNotIn("繳費", msg)  # 不帶訊息內容
+        # 同一天再 tick：不再推任何一則
+        self.assertEqual(self.call(self.now + timedelta(minutes=11)), "already")
+        self.assertEqual(len(self.sends()), 2)
+
+    def test_all_pushes_rejected_raises_no_marker_no_alert(self):
+        self._two_messages([False, False])
+        with self.assertRaises(goal_reminder.GoalReminderError):
+            self.call(self.now)
+        self.assertNotIn(self.marker, self.settings)
+        self.alert.assert_not_called()
+
+    def test_main_partial_failure_exits_0_and_prints_line(self):
+        self._two_messages([False, True])
+        with mock.patch.object(goal_reminder, "_now", return_value=self.now), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            goal_reminder.main()  # 不應 SystemExit
+        self.assertIn("1/2 LINE push(es) failed", out.getvalue())
+        self.assertEqual(self.settings[self.marker], self.now.strftime("%Y-%m-%d"))
+
     def test_all_allowed_hours_still_guarded(self):
         for h in (0, 5, 12, 18):
             with self.subTest(hour=h):
@@ -276,6 +386,18 @@ class SilenceCheckRunTest(_Base, unittest.TestCase):
         with mock.patch.dict(os.environ, {"SILENCE_HOURS": "48"}):
             self.assertEqual(self.call(self.now), "sent")
 
+    def test_nudged_for_read_failure_raises_and_sends_nothing(self):
+        # 「這段沉默已提醒過」讀不到時不能當成沒提醒過
+        def get_setting(key, default=None, strict=False):
+            if key == "silence_nudged_for":
+                raise goal_tracker.SheetsUnavailable("HTTP 500")
+            return self.settings.get(key, default)
+        self.patch(goal_tracker, "get_setting", side_effect=get_setting)
+        with self.assertRaises(self.error):
+            self.call(self.now)
+        self.assertEqual(self.sends(), [])
+        self.set_setting.assert_not_called()
+
     def test_no_last_activity_is_skipped(self):
         self.patch(silence_check, "get_last_activity", return_value=None)
         self.assertEqual(self.call(self.now), "skipped")
@@ -316,6 +438,10 @@ class WeeklyReviewRunTest(_Base, unittest.TestCase):
 # ─── weekly_quiz／weekly_homework（Telegram）──────────────
 
 class _TelegramBase(_Base):
+    def alert_target(self):
+        # quiz/homework 在 workflow 只裝 requests，用不依賴 utils 的 shared.alerts
+        return shared.alerts, "send_telegram_alert"
+
     def setup_job(self):
         self.gemini_resp = _Resp(200, {"candidates": [{"content": {"parts": [{"text": "內容"}]}}]})
         self.tg_calls = []

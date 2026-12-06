@@ -1,5 +1,7 @@
+import logging
 import os
 import sys
+import time
 import requests
 
 from datetime import datetime
@@ -81,14 +83,43 @@ def _force_run():
     return os.environ.get("FORCE_RUN", "").strip().lower() in ("1", "true", "yes")
 
 
-def _read_marker(goal_tracker, key, today):
-    """讀今天的執行標記。get_setting 讀取失敗會回 None（看起來像「還沒跑」，接著就會重複推播），
-    所以不是今天時先用 sheets_preflight 確認讀得到、再讀一次；讀不到就丟 SheetsUnavailable。"""
-    value = goal_tracker.get_setting(key)
-    if value == today:
-        return value
-    goal_tracker.sheets_preflight()
-    return goal_tracker.get_setting(key)
+def _read_marker(goal_tracker, key):
+    """讀今天的執行標記，strict：讀不到就丟 SheetsUnavailable，不能當成「還沒跑」再推一次。"""
+    return goal_tracker.get_setting(key, strict=True)
+
+
+# 測試可以 patch 掉；標記寫入重試之間的等待（3 次嘗試共等 4 秒）
+_sleep = time.sleep
+MARKER_WRITE_TRIES = 3
+MARKER_RETRY_PAUSE = 2
+
+
+def _save_markers(goal_tracker, job, pairs):
+    """推播成功後寫標記。寫入失敗重試幾次，仍失敗就告警一次、照樣算成功：
+    訊息已經送出，這時丟例外會讓排程重試而重送。"""
+    failed = []
+    for key, value in pairs:
+        for attempt in range(MARKER_WRITE_TRIES):
+            if goal_tracker.set_setting(key, value):
+                break
+            if attempt < MARKER_WRITE_TRIES - 1:
+                _sleep(MARKER_RETRY_PAUSE)
+        else:
+            failed.append(key)
+    if failed:
+        logging.error("%s: sent but marker not saved (%s)", job, ", ".join(failed))
+        print(f"{job}: sent but marker not saved ({', '.join(failed)}); may resend after a restart")
+        _alert(f"排程工作 {job}：已送出，但今天的執行標記存不進 Sheets，重啟後可能重送")
+    return not failed
+
+
+def _alert(msg):
+    # workflow 只裝 requests，用不依賴 utils 的 shared.alerts；告警失敗不能影響已經送出的結果
+    try:
+        from shared import alerts
+        alerts.send_telegram_alert(msg)
+    except Exception as exc:
+        logging.warning("alert failed: %s", type(exc).__name__)
 
 
 def run(now=None, *, force=False) -> str:
@@ -103,7 +134,7 @@ def run(now=None, *, force=False) -> str:
         return "skipped"
 
     try:
-        if _read_marker(goal_tracker, MARKER_KEY, today) == today:
+        if _read_marker(goal_tracker, MARKER_KEY) == today:
             print(f"Weekly homework already ran on {today}, skipping.")
             return "already"
     except goal_tracker.SheetsUnavailable as exc:
@@ -140,7 +171,7 @@ def run(now=None, *, force=False) -> str:
         raise WeeklyHomeworkError(f"Weekly homework Telegram send failed: {type(e).__name__}") from None
     if not tg_resp.ok:
         raise WeeklyHomeworkError(f"Weekly homework Telegram send failed: HTTP {tg_resp.status_code}")
-    goal_tracker.set_setting(MARKER_KEY, today)
+    _save_markers(goal_tracker, "weekly_homework", [(MARKER_KEY, today)])
     return "sent"
 
 

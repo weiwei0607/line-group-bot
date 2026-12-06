@@ -6,10 +6,12 @@
 import os
 import sys
 import random
+import logging
+import time
 from datetime import datetime, timezone, timedelta
 import goal_tracker
 from goal_tracker import get_last_activity, TW_TZ, _now
-from utils import call_gemini, send_line_message
+from utils import call_gemini, send_line_message, send_telegram_alert
 
 
 def _silence_hours():
@@ -39,14 +41,42 @@ def _taipei(now):
     return now.astimezone(TW_TZ)
 
 
-def _read_marker(key, today):
-    """讀今天的執行標記。get_setting 讀取失敗會回 None（看起來像「還沒跑」，接著就會重複推播），
-    所以不是今天時先用 sheets_preflight 確認讀得到、再讀一次；讀不到就丟 SheetsUnavailable。"""
-    value = goal_tracker.get_setting(key)
-    if value == today:
-        return value
-    goal_tracker.sheets_preflight()
-    return goal_tracker.get_setting(key)
+def _read_marker(key):
+    """讀今天的執行標記，strict：讀不到就丟 SheetsUnavailable，不能當成「還沒跑」再推一次。"""
+    return goal_tracker.get_setting(key, strict=True)
+
+
+# 測試可以 patch 掉；標記寫入重試之間的等待（3 次嘗試共等 4 秒）
+_sleep = time.sleep
+MARKER_WRITE_TRIES = 3
+MARKER_RETRY_PAUSE = 2
+
+
+def _save_markers(job, pairs):
+    """推播成功後寫標記。寫入失敗重試幾次，仍失敗就告警一次、照樣算成功：
+    訊息已經送出，這時丟例外會讓排程重試而重送。"""
+    failed = []
+    for key, value in pairs:
+        for attempt in range(MARKER_WRITE_TRIES):
+            if goal_tracker.set_setting(key, value):
+                break
+            if attempt < MARKER_WRITE_TRIES - 1:
+                _sleep(MARKER_RETRY_PAUSE)
+        else:
+            failed.append(key)
+    if failed:
+        logging.error("%s: sent but marker not saved (%s)", job, ", ".join(failed))
+        print(f"{job}: sent but marker not saved ({', '.join(failed)}); may resend after a restart")
+        _alert(f"排程工作 {job}：已送出，但今天的執行標記存不進 Sheets，重啟後可能重送")
+    return not failed
+
+
+def _alert(msg):
+    # 告警失敗不能影響已經送出的結果
+    try:
+        send_telegram_alert(msg)
+    except Exception as exc:
+        logging.warning("alert failed: %s", type(exc).__name__)
 
 
 def run(now=None) -> str:
@@ -54,7 +84,7 @@ def run(now=None) -> str:
     now = _taipei(now)
     today = now.strftime("%Y-%m-%d")
     try:
-        if _read_marker("silence_check_last_run", today) == today:
+        if _read_marker("silence_check_last_run") == today:
             print(f"silence_check already ran on {today}, skipping.")
             return "already"
     except goal_tracker.SheetsUnavailable as exc:
@@ -77,8 +107,13 @@ def run(now=None) -> str:
     # 同一段沉默只提醒一次：last_activity 沒變就代表上次提醒後還是沒人說話
     last_key = last.strftime("%Y-%m-%d %H:%M:%S")
     try:
+        # strict：讀不到時當成「這段沉默還沒提醒過」會重複推播
+        nudged_raw = goal_tracker.get_setting("silence_nudged_for", strict=True)
+    except goal_tracker.SheetsUnavailable as exc:
+        raise SilenceCheckError(f"Sheets unavailable, nothing sent: {exc}") from exc
+    try:
         # 解析後再比，Sheets 把時間顯示成別的寫法（例如 9:05:00）時才不會比錯
-        nudged_for = datetime.strptime(goal_tracker.get_setting("silence_nudged_for"), "%Y-%m-%d %H:%M:%S").replace(tzinfo=TW_TZ)
+        nudged_for = datetime.strptime(nudged_raw, "%Y-%m-%d %H:%M:%S").replace(tzinfo=TW_TZ)
     except (TypeError, ValueError):
         nudged_for = None
     if nudged_for == last:
@@ -96,8 +131,7 @@ def run(now=None) -> str:
         raise SilenceCheckError(f"Silence breaker: LINE push failed after {hours_since:.1f}h of silence")
     print(f"Sent silence breaker after {hours_since:.1f}h of silence")
 
-    goal_tracker.set_setting("silence_nudged_for", last_key)
-    goal_tracker.set_setting("silence_check_last_run", today)
+    _save_markers("silence_check", [("silence_nudged_for", last_key), ("silence_check_last_run", today)])
     return "sent"
 
 

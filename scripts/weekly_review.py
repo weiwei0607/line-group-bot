@@ -4,8 +4,10 @@
 支援：沒設目標、單一目標、多目標
 """
 
+import logging
 import os
 import sys
+import time
 
 import goal_tracker
 from goal_tracker import (
@@ -14,7 +16,7 @@ from goal_tracker import (
     get_cycle_total, _goal_keyword, _goal_days_from_log,
     is_goal_completed, _now, TW_TZ,
 )
-from utils import call_gemini, send_line_message
+from utils import call_gemini, send_line_message, send_telegram_alert
 from config import MEMBERS
 
 
@@ -38,14 +40,42 @@ def _force_run():
     return os.environ.get("FORCE_RUN", "").strip().lower() in ("1", "true", "yes")
 
 
-def _read_marker(key, today):
-    """讀今天的執行標記。get_setting 讀取失敗會回 None（看起來像「還沒跑」，接著就會重複推播），
-    所以不是今天時先用 sheets_preflight 確認讀得到、再讀一次；讀不到就丟 SheetsUnavailable。"""
-    value = goal_tracker.get_setting(key)
-    if value == today:
-        return value
-    goal_tracker.sheets_preflight()
-    return goal_tracker.get_setting(key)
+def _read_marker(key):
+    """讀今天的執行標記，strict：讀不到就丟 SheetsUnavailable，不能當成「還沒跑」再推一次。"""
+    return goal_tracker.get_setting(key, strict=True)
+
+
+# 測試可以 patch 掉；標記寫入重試之間的等待（3 次嘗試共等 4 秒）
+_sleep = time.sleep
+MARKER_WRITE_TRIES = 3
+MARKER_RETRY_PAUSE = 2
+
+
+def _save_markers(job, pairs):
+    """推播成功後寫標記。寫入失敗重試幾次，仍失敗就告警一次、照樣算成功：
+    訊息已經送出，這時丟例外會讓排程重試而重送。"""
+    failed = []
+    for key, value in pairs:
+        for attempt in range(MARKER_WRITE_TRIES):
+            if goal_tracker.set_setting(key, value):
+                break
+            if attempt < MARKER_WRITE_TRIES - 1:
+                _sleep(MARKER_RETRY_PAUSE)
+        else:
+            failed.append(key)
+    if failed:
+        logging.error("%s: sent but marker not saved (%s)", job, ", ".join(failed))
+        print(f"{job}: sent but marker not saved ({', '.join(failed)}); may resend after a restart")
+        _alert(f"排程工作 {job}：已送出，但今天的執行標記存不進 Sheets，重啟後可能重送")
+    return not failed
+
+
+def _alert(msg):
+    # 告警失敗不能影響已經送出的結果
+    try:
+        send_telegram_alert(msg)
+    except Exception as exc:
+        logging.warning("alert failed: %s", type(exc).__name__)
 
 
 def run(now=None, *, force=False) -> str:
@@ -61,9 +91,10 @@ def run(now=None, *, force=False) -> str:
     # 讀取失敗時非 strict 的讀取會回空 dict，看起來就像「大家都沒設目標／沒打卡」。
     # preflight 只證明讀得到一次，所以之後每一次讀取也都用 strict，任何一次失敗就整則不發
     try:
-        if _read_marker(MARKER_KEY, today) == today:
+        if _read_marker(MARKER_KEY) == today:
             print(f"weekly_review already ran on {today}, skipping.")
             return "already"
+        goal_tracker.sheets_preflight()
         cycle_id, day, _ = get_cycle_info(now)
         total_days = get_cycle_total(cycle_id)
         # 完成率的分母用「已經過的天數」；用整個週期天數的話，週期剛開始時全勤也只有 20%
@@ -176,7 +207,7 @@ def run(now=None, *, force=False) -> str:
         raise WeeklyReviewError("Weekly review: LINE push failed")
     print(f"Weekly review sent at {now.strftime('%H:%M')}")
 
-    goal_tracker.set_setting(MARKER_KEY, today)
+    _save_markers("weekly_review", [(MARKER_KEY, today)])
     return "sent"
 
 
