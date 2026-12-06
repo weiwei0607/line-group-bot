@@ -364,12 +364,63 @@ def _dispatch_keyword_leads(text: str) -> bool:
     return True
 
 
-def _push_messages(messages: list):
-    """Push messages to the default group."""
-    gid = os.environ.get("LINE_GROUP_ID", "")
-    if gid:
-        from line_push import push_messages
-        push_messages(gid, messages)
+_NO_SOURCE = object()
+
+
+def _origin_id(source):
+    """請求是從哪個聊天室來的：群組／多人聊天室回該 id，1:1 回本人 user_id；判斷不出來回 None"""
+    for attr in ("group_id", "room_id", "user_id"):
+        value = getattr(source, attr, None)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def _push_messages(messages: list, source=_NO_SOURCE):
+    """Push messages to the default group, or back to the chat that `source` came from."""
+    if source is _NO_SOURCE:
+        gid = os.environ.get("LINE_GROUP_ID", "")
+        if gid:
+            from line_push import push_messages
+            push_messages(gid, messages)
+        return
+    to = _origin_id(source)
+    if not to:
+        # 不知道該回哪裡時寧可不送：私訊的內容不能退回去推到家庭群組
+        _logging.warning("delayed push dropped: request origin unknown")
+        return
+    from line_push import push_messages
+    push_messages(to, messages)
+
+
+def _async_push_back(source, reply_token: str, placeholder: str, fn, *args):
+    """跟 _async_push 一樣先回 placeholder、背景跑 fn 再推播，但結果送回發問的聊天室。
+    家庭群組的請求原封不動交給 _async_push（行為與先前完全相同）。"""
+    to = _origin_id(source)
+    if to and to == os.environ.get("LINE_GROUP_ID", "").strip():
+        _async_push(reply_token, placeholder, fn, *args)
+        return
+    from line_push import reply_text as _rt
+    _rt(reply_token, placeholder)
+
+    def _run():
+        try:
+            result = fn(*args)
+            if isinstance(result, tuple):
+                text_r, img_r = result[0], result[1] if len(result) > 1 else None
+            else:
+                text_r, img_r = result, None
+            msgs = []
+            if text_r:
+                msgs.append({"type": "text", "text": str(text_r)[:4900]})
+            if img_r:
+                msgs.append({"type": "image", "originalContentUrl": img_r, "previewImageUrl": img_r})
+            if msgs:
+                _push_messages(msgs, source=source)
+        except Exception as exc:
+            _logging.warning("async push (origin) failed: %s", type(exc).__name__)
+            send_telegram_alert(f"async_push 失敗：{type(exc).__name__}")
+    threading.Thread(target=_run, daemon=True).start()
 
 
 def _source_allowed(source) -> bool:
@@ -637,7 +688,7 @@ def handle_message(event):
         if logs:
             sample = logs[-80:]
             chat_text = "\n".join(f"{n}：{m}" for n, m in sample)
-            _async_push(reply_token, "📝 Gemini 整理中...", lambda: call_gemini(
+            _async_push_back(source, reply_token, "📝 Gemini 整理中...", lambda: call_gemini(
                 f"以下是朋友群最近一週的聊天記錄（節選）：\n{chat_text}\n\n"
                 "請用輕鬆幽默的語氣，100字以內，整理這週大家聊了什麼、有什麼有趣的事，繁體中文。"
             ) or "這週大家都很忙，聊得不多 😅")
@@ -775,12 +826,12 @@ def handle_message(event):
 
     # ── YouTube 搜尋 ──
     elif m := re.match(r'^找影片\s+(.+)$', text, re.MULTILINE):
-        _async_push(reply_token, "🎬 搜尋影片中...", fetch_youtube, m.group(1).strip())
+        _async_push_back(source, reply_token, "🎬 搜尋影片中...", fetch_youtube, m.group(1).strip())
         return
 
     # ── 改寫文案 ──
     elif m := re.match(r'^改寫\s+(.+)$', text, re.DOTALL):
-        _async_push(reply_token, "✍️ 改寫中，請稍候...", rewrite_text, m.group(1).strip())
+        _async_push_back(source, reply_token, "✍️ 改寫中，請稍候...", rewrite_text, m.group(1).strip())
         return
 
     # ── 投票 ──
@@ -929,7 +980,7 @@ def handle_message(event):
     # ── 星座配對 ──
     elif m := re.match(r'^配對星座\s+(\S+)\s+(\S+)$', text):
         s1, s2 = m.group(1).strip(), m.group(2).strip()
-        _async_push(reply_token, "💫 星座配對計算中...", match_zodiac, s1, s2)
+        _async_push_back(source, reply_token, "💫 星座配對計算中...", match_zodiac, s1, s2)
         return
 
 
@@ -937,7 +988,7 @@ def handle_message(event):
 
     # ── 隨機挑戰 ──
     elif re.search(r'隨機挑戰|幫我想挑戰|給我挑戰', text):
-        _async_push(reply_token, "🎯 出題中...", lambda: call_gemini(
+        _async_push_back(source, reply_token, "🎯 出題中...", lambda: call_gemini(
             "幫我想一個有趣的7天個人小挑戰，適合上班族或學生，具體可執行，"
             "格式：\n🎯 本週挑戰：[挑戰名稱]\n\n每天要做：[具體行動]\n\n為什麼值得試：[一句話]\n\n加油！"
         ) or "🎯 本週挑戰：每天喝 2000ml 水\n\n每天要做：用水杯計量，睡前確認\n\n為什麼值得試：改善皮膚和精神狀態 💪")
