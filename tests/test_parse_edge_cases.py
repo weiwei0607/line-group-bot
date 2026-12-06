@@ -297,5 +297,21 @@ class UnspacedReminderRoutingTests(RoutingBase):
             self.assertNotIn("<提醒>", self.run_text(text), text)
 
 
+
+class UnspacedReminderNarrowExclusionTests(unittest.TestCase):
+    """排除條件只擋短的整句稱讚／陳述，不擋真的提醒。"""
+
+    def test_real_reminders_starting_with_excluded_words_are_kept(self):
+        for text in ("提醒毛毛明天是媽媽生日要買蛋糕", "提醒太后明天真的要繳費了", "提醒毛毛明天很早要出門",
+                     "提醒二毛今天很重要的會議 14:00", "提醒毛毛明天有夠多事 先買菜", "提醒毛毛明天好市多採買",
+                     "提醒太后明天好好休息"):
+            self.assertTrue(todos.is_unspaced_reminder(text), text)
+
+    def test_short_praise_still_excluded(self):
+        for text in ("提醒太后今天辛苦了", "提醒毛毛今天很乖", "提醒二毛明天是星期六", "提醒太后今天真棒",
+                     "提醒毛毛明天交報告？"):
+            self.assertFalse(todos.is_unspaced_reminder(text), text)
+
+
 if __name__ == "__main__":
     unittest.main()
