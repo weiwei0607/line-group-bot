@@ -915,7 +915,11 @@ def get_todos_by_date(date_str: str) -> list[dict]:
 def get_overdue_todos() -> list[dict]:
     """Get todos past their due date that are still pending."""
     today = _now().strftime("%Y-%m-%d")
-    return [t for t in get_todos(status="待辦") if t["date"] < today]
+    # 到期日空白或不是 YYYY-MM-DD 的不算逾期（字串比較會把 "" 當成最小而天天催）
+    return [
+        t for t in get_todos(status="待辦")
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", t["date"] or "") and t["date"] < today
+    ]
 
 
 # ─── Next cycle info ──────────────────────────────────────
@@ -1133,11 +1137,16 @@ def get_today_birthdays() -> list[str]:
         return []
     try:
         token, rows = _get_nickname_rows()
-        today = _now().strftime("%m-%d")
+        now = _now()
+        today = now.strftime("%m-%d")
+        # 非閏年沒有 2/29：改在 2/28 慶祝（3/1 不重複觸發）
+        days = {today}
+        if today == "02-28" and not calendar.isleap(now.year):
+            days.add("02-29")
         return [
             row[1]
             for row in rows[1:]
-            if len(row) >= 4 and _birthday_mmdd(row[3]) == today and row[1]
+            if len(row) >= 4 and _birthday_mmdd(row[3]) in days and row[1]
         ]
     except Exception:
         return []

@@ -81,18 +81,27 @@ def handle_image(event, configuration):
         reply_text(reply_token, "🖼️ 去背處理中，請稍候...")
 
         def _do_remove_bg():
-            from api_helpers import remove_background
-            from commands import _push_messages
-            result_url = remove_background(img_bytes)
-            if result_url:
-                _push_messages([
-                    {"type": "text", "text": "✅ 去背完成！"},
-                    {"type": "image",
-                     "originalContentUrl": result_url,
-                     "previewImageUrl": result_url},
-                ])
-            else:
-                _push_messages([{"type": "text", "text": "去背失敗，請稍後再試 😢"}])
+            # 背景執行緒的例外沒人接，不處理的話使用者只會看到「處理中」就沒下文
+            try:
+                from api_helpers import remove_background
+                from commands import _push_messages
+                result_url = remove_background(img_bytes)
+                if result_url:
+                    _push_messages([
+                        {"type": "text", "text": "✅ 去背完成！"},
+                        {"type": "image",
+                         "originalContentUrl": result_url,
+                         "previewImageUrl": result_url},
+                    ])
+                else:
+                    _push_messages([{"type": "text", "text": "去背失敗，請稍後再試 😢"}])
+            except Exception as exc:
+                logging.warning("remove_bg thread failed: %s", type(exc).__name__)
+                try:
+                    from commands import _push_messages
+                    _push_messages([{"type": "text", "text": "去背失敗，請稍後再試 😢"}])
+                except Exception as exc2:
+                    logging.warning("remove_bg error push failed: %s", type(exc2).__name__)
 
         threading.Thread(target=_do_remove_bg, daemon=True).start()
         return
