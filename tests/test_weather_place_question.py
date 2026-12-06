@@ -78,6 +78,14 @@ class TestUnchanged(WeatherCase):
                          "星期五臺中會下雨嗎": "台中"}.items():
             self.assertEqual(weather._extract_city(t), place, t)
 
+    def test_second_place_anywhere_keeps_old_answer(self):
+        self.assertIsNone(weather._extract_city("彰化明天會下雨嗎雲林呢"))
+        self.assertIsNone(weather._extract_city("臺中明天會下雨嗎臺南呢"))
+        # 有「天氣」時原本就照字面查，查的不是同一個地方就照舊
+        self.assertEqual(weather._extract_city("彰化跟斗六天氣"), "彰化跟斗六")
+        self.assertEqual(weather._extract_city("彰化縣天氣"), "彰化縣")
+        self.assertEqual(weather._extract_city("臺南天氣真好"), "台南")
+
     def test_bank_is_not_the_county(self):
         for t in ["彰化銀行明天會下雨嗎", "我去彰化銀行領錢明天會下雨嗎", "雲林銀行明天會下雨嗎"]:
             self.assertIsNone(weather._extract_city(t), t)

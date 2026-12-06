@@ -1069,11 +1069,16 @@ def _extract_city(text: str) -> str | None:
     extra = [(m.start(), _TW_EXTRA_PLACES[m.group(1) or m.group(2)])
              for m in _TW_EXTRA_RE.finditer(rest)
              if not wx or m.start() < wx.start()]
-    # 算「幾個地方」時不看前面的字（「臺中跟臺南」的臺南也算一個）
-    named = {p for _, p in found} | {_TW_EXTRA_PLACES[k] for k in _TW_EXTRA_PLACES
-                                     if k in rest and (not wx or rest.find(k) < wx.start())}
+    # 算「幾個地方」時不看前面的字、也不管在不在天氣字眼後面
+    # （「臺中跟臺南」「彰化明天會下雨嗎雲林呢」都算兩個）
+    named = {c for c in _TW_LITERAL_PLACES if c in rest} | \
+            {_TW_EXTRA_PLACES[k] for k in _TW_EXTRA_PLACES if k in rest}
     if extra and len(named) == 1:
-        return min(found + extra)[1]
+        place = min(found + extra)[1]
+        # 有「天氣」時原本就照字面查；照字面查的不是同一個地方（「彰化跟斗六天氣」）就照舊
+        literal = _free_text_place(rest)
+        if literal is None or _TW_EXTRA_PLACES.get(literal, literal) == place:
+            return place
     if found:
         return min(found)[1]
     return _free_text_place(rest)
