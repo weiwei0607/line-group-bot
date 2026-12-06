@@ -67,6 +67,23 @@ class TestUnchanged(WeatherCase):
         for t in ["平臺中明天會下雨嗎", "舞臺東西明天會下雨嗎要收嗎"]:
             self.assertIsNone(weather._extract_city(t), t)
 
+    def test_tai_inside_ordinary_words_keeps_old_answer(self):
+        # 臺X 只有在句首、非中文字後面、或「去到在住回從來往」後面才算地名
+        for t in ["露臺東西明天要收嗎會下雨", "明天天臺東西會淋雨嗎", "前臺東西明天會淋到雨嗎",
+                  "窗臺中間的花明天會下雨嗎", "看臺中間明天會不會下雨", "明天轉臺中天新聞說會下雨嗎",
+                  "站臺北邊明天會下雨嗎", "上臺北明天會下雨嗎"]:
+            self.assertIsNone(weather._extract_city(t), t)
+        for t, place in {"去臺中明天會下雨嗎": "台中", "我住臺北明天會下雨嗎": "台北",
+                         "小棉襖 臺南明天會下雨嗎": "台南", "，臺東明天會下雨嗎": "台東",
+                         "星期五臺中會下雨嗎": "台中"}.items():
+            self.assertEqual(weather._extract_city(t), place, t)
+
+    def test_bank_is_not_the_county(self):
+        for t in ["彰化銀行明天會下雨嗎", "我去彰化銀行領錢明天會下雨嗎", "雲林銀行明天會下雨嗎"]:
+            self.assertIsNone(weather._extract_city(t), t)
+        for t in ["彰化師大明天會下雨嗎", "雲林科大明天會下雨嗎", "雲林人明天會下雨嗎"]:
+            self.assertIsNotNone(weather._extract_city(t), t)
+
     def test_lianjiang_not_guessed(self):
         # 連江也是福建的縣名，geocoder 查不準，維持原樣
         self.assertIsNone(weather._extract_city("連江明天會下雨嗎"))
