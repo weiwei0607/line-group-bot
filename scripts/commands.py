@@ -294,6 +294,18 @@ _CHECKIN_CHAT_RE = re.compile(
     r'^打卡(?=[^嗎沒呢?？]*[嗎沒呢?？])\s*(?:成功|完成|好|過)?[\s!！。.~～，,]*[了沒有嗎吧呢啊喔哦耶啦嘛呀囉?？]'
     r'[了沒有嗎吧呢啊喔哦耶啦嘛呀囉\s?？!！。.~～，,]*$')
 _CHECKIN_HINT = "要打卡請輸入「打卡 今天做了什麼」\n想看今天誰打卡了，輸入「今日打卡」😊"
+# 跟 _GOAL_CHAT_RE 同一套：沒有分隔符號、後面是在問怎麼用／有沒有用，回提示不記錄
+# （原本會記成內容「怎麼打」「有用嗎」的打卡）。「打卡 今天有運動嗎」有空白，照舊記錄。
+_CHECKIN_ASK_RE = re.compile(
+    r'^打卡(?![：:\s])(?:'
+    r'(?:要|該|應該|到底)?(?:怎麼|怎樣|如何).*'
+    r'|的(?:格式|指令|方法|方式|用法|時候).*'
+    r'|要(?:寫|打|輸入)什麼.*'
+    r'|是(?:什麼|啥|幹嘛).*'
+    r'|有(?:用|效)(?:嗎|沒有?)[\s?？!！。.~～]*'
+    r')$', re.DOTALL)
+# 「打卡機壞了」講的是打卡機，不是打卡，也不用回提示（「打卡機車…」除外）
+_CHECKIN_MACHINE_RE = re.compile(r'^打卡機(?!車)')
 
 # 「叫我＋常見動作／時間」是在講話，不是改暱稱（暱稱是目標／打卡的 key，改錯會對不上）
 _NICK_DENY_RE = re.compile(
@@ -328,6 +340,10 @@ _COUNTDOWN_DATE_RE = re.compile(_DISPATCH_DATE)
 
 # 「[日期]…嗎」要再帶到跟天氣有關的字才算問天氣（「明天有空嗎」不是）
 _WEATHER_HINT_RE = re.compile(r'冷|熱|涼|暖|雨|晴|陰|風|雪|傘|外套|穿|曬|太陽|濕|悶')
+# 講天氣的陳述句（「記得帶傘」「外面在下雨」「今天天氣真好」）不是在查預報；
+# 只擋這幾種句型、而且沒有疑問語氣的，其餘照舊回天氣
+_WEATHER_CHAT_RE = re.compile(r'記得.{0,4}帶傘|(?:在|正在)下雨|下雨了|天氣(?:真|很|超|好|太|蠻|挺|不錯)')
+_WEATHER_ASK_RE = re.compile(r'嗎|[?？]|如何|怎樣|怎麼樣|多少|幾度|會不會|要不要|有沒有|好不好|呢')
 
 _BMI_USAGE = "請傳「BMI 身高 體重」\n例：BMI 165 55"
 
@@ -682,10 +698,10 @@ def handle_message(event):
             reply_text = "\n".join(lines)
 
     # ── 十日目標：打卡 ──
-    elif _CHECKIN_CHAT_RE.match(text):
+    elif _CHECKIN_CHAT_RE.match(text) or _CHECKIN_ASK_RE.match(text):
         reply_text = _CHECKIN_HINT
 
-    elif text.startswith("打卡") and text != "打卡進度":  # 「打卡進度」只會在等翻譯內容時走到這裡
+    elif text.startswith("打卡") and text != "打卡進度" and not _CHECKIN_MACHINE_RE.match(text):  # 「打卡進度」只會在等翻譯內容時走到這裡
         try:
             cycle_id, _, _ = get_cycle_info()
             goals_dict = get_goals(cycle_id)
@@ -750,7 +766,11 @@ def handle_message(event):
 
     # ── 摘要 ──
     elif m := re.match(r'^摘要\s*(.+)$', text, re.DOTALL):
-        reply_text = fetch_tldr(m.group(1).strip())
+        tldr_arg = m.group(1).strip()
+        # 網址後面換行補的話（「幫我看」）不是網址的一部分；貼長文的照舊整段收
+        if re.match(r'https?://', tldr_arg):
+            tldr_arg = tldr_arg.split()[0]
+        reply_text = fetch_tldr(tldr_arg)
 
     # ── YouTube 搜尋 ──
     elif m := re.match(r'^找影片\s+(.+)$', text, re.MULTILINE):
@@ -781,7 +801,7 @@ def handle_message(event):
         any(k in text for k in ("天氣", "下雨", "會下雨", "帶傘", "氣溫", "溫度", "適合出門", "出門嗎"))
         or (_parse_date_offset(text) and ("嗎" in text or "?" in text or "？" in text)
             and _WEATHER_HINT_RE.search(text))
-    ):
+    ) and not (_WEATHER_CHAT_RE.search(text) and not _WEATHER_ASK_RE.search(text)):
         reply_text = get_weather_v2(text)
 
     # ── 找歌 ──
@@ -829,8 +849,9 @@ def handle_message(event):
         reply_text = q if q else "✨ 今天也要加油！"
 
     # ── 寶可夢詳細 ──
-    elif m := re.match(r'^寶可夢\s*(.+)$', text, re.MULTILINE):
-        result = fetch_pokemon_detail(m.group(1).strip())
+    # 沒有空白時只收英文名／編號（API 也只認這些）：「寶可夢好好玩」是聊天
+    elif m := re.match(r'^寶可夢(?:\s+(\S.*)|([A-Za-z0-9-]+))$', text, re.MULTILINE):
+        result = fetch_pokemon_detail((m.group(1) or m.group(2)).strip())
         if isinstance(result, tuple):
             reply_text, reply_image_url = result
         else:
@@ -893,7 +914,10 @@ def handle_message(event):
     # ── 食譜 [食材] ──
 
     # ── QR Code ──
-    elif m := re.match(r'^QR\s+(.+)$', text, re.IGNORECASE | re.DOTALL):
+    # 「QR code 在哪」是在聊 QR code，不是要做一張內容「code 在哪」的圖；
+    # 「QR code 網址」照樣幫網址做
+    elif (m := re.match(r'^QR\s+(?:code\s+(?=https?://))?(.+)$', text, re.IGNORECASE | re.DOTALL)) \
+            and not re.match(r'codes?\b', m.group(1), re.IGNORECASE):
         url_or_text = m.group(1).strip()
         qr_text, qr_img = fetch_qr_code(url_or_text)
         reply_text = qr_text
