@@ -554,8 +554,25 @@ def handle_message(event):
         reply_text = f"Group ID: {group_id or '非群組訊息'}"
 
     elif text == "!測試早安":
-        reply_text = "⏳ 生成早安訊息中..."
-        threading.Thread(target=send_morning_greeting, daemon=True).start()
+        _origin = _origin_id(source)
+        if not _origin or _origin != os.environ.get("LINE_GROUP_ID", "").strip():
+            # send_morning_greeting 只會推到家庭群組（weather.py 不收目的地），私訊不能借它推進群組
+            reply_text = "這個指令只能在家庭群組裡用，私訊不會推早安訊息 🙏"
+        else:
+            _cd_key = f"cd:test_greeting:{_origin}"
+            _in_cooldown = False
+            try:
+                from state import kv_get, kv_set
+                _in_cooldown = bool(kv_get(_cd_key))
+                if not _in_cooldown:
+                    kv_set(_cd_key, 1, ttl_seconds=60)
+            except Exception:
+                _in_cooldown = False  # 狀態庫壞了就放行，不讓指令跟著壞
+            if _in_cooldown:
+                reply_text = "剛剛才測試過，請等 1 分鐘再試 ⏳"
+            else:
+                reply_text = "⏳ 生成早安訊息中..."
+                threading.Thread(target=send_morning_greeting, daemon=True).start()
 
     elif text == "!測試總結":
         import traceback
