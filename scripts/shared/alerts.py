@@ -34,6 +34,11 @@ _SCRUB_RULES = [
      r"\1?" + _MASK),
     # Bearer / Basic 權杖
     (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9\-._~+/]+=*"), r"\1 " + _MASK),
+    # 密碼值可能含空白與符號：有引號吃到收引號（引號保留，才冪等），沒引號吃到行尾、遇中文即停。
+    # 用 (?a) 而非 Unicode 的 IGNORECASE，否則 s／k 會對應到 \u0080 以上的字元而被字元集排除
+    (re.compile(r"(?ai)(?<![A-Za-z0-9_])((?:password|passwd|pwd)['\"]?\s*[=:]\s*)"
+                r"(?:(\")[^\"\n]*\"|(')[^'\n]*'|[^\s'\"\u0080-\uffff][^\n'\"\u0080-\uffff]*)"),
+     lambda m: m.group(1) + (m.group(2) or m.group(3) or "") + _MASK + (m.group(2) or m.group(3) or "")),
     # key=xxx、'api_key': 'xxx'、"token":"xxx"
     (re.compile(r"(?i)(?<![A-Za-z0-9_])(" + _KEY_NAMES + r"['\"]?\s*[=:]\s*['\"]?)" + _VAL),
      r"\1" + _MASK),
@@ -41,13 +46,21 @@ _SCRUB_RULES = [
     (re.compile(r"(?i)((?<![A-Za-z0-9_])(?:api\s?key|key|token|secret|password)|金鑰|密鑰|密碼|權杖)"
                 r"(\W{1,3}?)[A-Za-z0-9_\-+/]{16,}=*"),
      r"\1\2" + _MASK),
-    # 常見金鑰前綴（Google、Groq、OpenAI、GitHub、Slack）
-    (re.compile(r"\b(?:AIza[0-9A-Za-z_\-]{20,}|gsk_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_\-]{16,}|"
+    # 常見金鑰前綴（Google、Groq、OpenAI、GitHub、Slack、Google OAuth client secret／access token）
+    (re.compile(r"\b(?:AIza[0-9A-Za-z_\-]{20,}|GOCSPX-[0-9A-Za-z_\-]{10,}|ya29\.[0-9A-Za-z_\-]{10,}|gsk_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_\-]{16,}|"
                 r"gh[pousr]_[A-Za-z0-9]{20,}|xox[abprs]-[A-Za-z0-9\-]{10,})"), _MASK),
 ]
 
+# 金鑰被換行截成兩段：遮罩後緊接的下一行若是英數混雜的長字串，視為金鑰的後半（見 _mask_wrapped）
+_WRAPPED = re.compile(r"\*\*\*(\r?\n[ \t]*)([A-Za-z0-9_+/=\-]{8,})(?![A-Za-z0-9_+/=\-])")
+# %3A %2F %3F %3D %26 %40 %23：只還原 URL 結構字元（不整段 unquote，避免二次解碼破壞冪等）
+_PCT_STRUCT = re.compile(r"%(?:3[AaFfDd]|2[Ff6]|40|23)")
+
 # 32 字以上、英數混雜的連續字串多半是金鑰；LINE 的 U/C/R + 32 hex ID 保留
 _LONG_RUN = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z0-9_]{32,}(?![A-Za-z0-9_])")
+# base64／base64url 權杖會夾 + / - =，_LONG_RUN 會被切碎而漏掉大半；擴充字元集的版本要求大小寫與數字
+# 都出現，路徑、日期、UUID、kebab-case 名稱（幾乎全小寫）才不會被誤遮
+_LONG_B64 = re.compile(r"(?<![A-Za-z0-9_+/=\-])[A-Za-z0-9_+/=\-]{32,}(?![A-Za-z0-9_+/=\-])")
 _LINE_ID = re.compile(r"[UCR][0-9a-f]{32}")
 
 
@@ -60,6 +73,24 @@ def _mask_long_run(m) -> str:
     return s
 
 
+def _mask_long_b64(m) -> str:
+    s = m.group(0)
+    if _LINE_ID.fullmatch(s):
+        return s
+    if (any(c.isdigit() for c in s) and any(c.isupper() for c in s)
+            and any(c.islower() for c in s) and s.isascii()):
+        return _MASK
+    # 不像 base64 權杖：退回原本只看英數底線的規則，行為不變
+    return _LONG_RUN.sub(_mask_long_run, s)
+
+
+def _mask_wrapped(m) -> str:
+    part = m.group(2)
+    if any(c.isdigit() for c in part) and any(c.isalpha() for c in part):
+        return _MASK + m.group(1) + _MASK
+    return m.group(0)
+
+
 def scrub_secrets(msg, max_len: int = SCRUB_MAX_LEN) -> str:
     """把告警文字裡的 URL query、帳密、金鑰／token 遮掉並限制長度。永不 raise。"""
     try:
@@ -67,9 +98,11 @@ def scrub_secrets(msg, max_len: int = SCRUB_MAX_LEN) -> str:
             msg = msg.decode("utf-8", "replace")
         text = msg if isinstance(msg, str) else str(msg)
         text = text[: max_len * 4]  # 先粗切，避免超長字串讓 regex 跑太久
+        text = _PCT_STRUCT.sub(lambda m: chr(int(m.group(0)[1:], 16)), text)
         for pattern, repl in _SCRUB_RULES:
             text = pattern.sub(repl, text)
-        text = _LONG_RUN.sub(_mask_long_run, text)
+        text = _WRAPPED.sub(_mask_wrapped, text)
+        text = _LONG_B64.sub(_mask_long_b64, text)
         if len(text) > max_len:
             text = text[:max_len] + "…（已截斷）"
         return text

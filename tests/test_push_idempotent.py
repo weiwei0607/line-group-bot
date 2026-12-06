@@ -184,6 +184,80 @@ class ScrubTests(unittest.TestCase):
             with self.subTest(s=s):
                 self.assertEqual(alerts.scrub_secrets(s), s)
 
+    # ─── 複審找到的漏網形狀（值全是假的）───
+    def test_leak_urlencoded_query(self):
+        out = alerts.scrub_secrets("url: https%3A%2F%2Fapi.example.com%2Fv1%3Fapikey%3Dabcd1234efgh5678")
+        self.assertNotIn("abcd1234efgh5678", out)
+        self.assertIn("api.example.com", out)
+
+    def test_leak_key_split_across_newline(self):
+        out = alerts.scrub_secrets("key=abcd1234\nefgh5678ijkl")
+        self.assertNotIn("efgh5678ijkl", out)
+        self.assertNotIn("abcd1234", out)
+
+    def test_leak_password_with_space_and_symbols(self):
+        out = alerts.scrub_secrets("password=p@ss w0rd!")
+        self.assertNotIn("p@ss", out)
+        self.assertNotIn("w0rd", out)
+        out = alerts.scrub_secrets('{"password": "p@ss w0rd!", "user": "bob"}')
+        self.assertNotIn("w0rd", out)
+        self.assertIn("bob", out)
+
+    def test_leak_google_oauth_client_secret(self):
+        out = alerts.scrub_secrets("oauth failed GOCSPX-FakeFakeFake_0123456789abcd end")
+        self.assertNotIn("FakeFake", out)
+        self.assertIn("oauth failed", out)
+
+    def test_leak_ya29_access_token(self):
+        out = alerts.scrub_secrets("auth ya29.a0FakeFake-1234_abcd-EFGH-5678_wxyz-9999 end")
+        for piece in ("a0Fake", "1234_abcd", "EFGH", "5678", "wxyz", "9999"):
+            self.assertNotIn(piece, out)
+
+    def test_leak_bare_base64_token_fully_masked(self):
+        parts = ["Zx9fK2vQ8pLmN3bR7t", "Y1wE5uI0oP4aS6dF8g", "H2jK7lZ", "cVBn1M9qW3eR5", "tY7uI0oP4aS6d",
+                 "F8gH2jK7lZxCvB", "nM1qW2eR3tY4uI5", "oP6aS7dF8gH9jK0l"]
+        tok = "+".join(parts[:3]) + "/" + "/".join(parts[3:6]) + "-" + "-".join(parts[6:]) + "="
+        out = alerts.scrub_secrets("Authorization header was " + tok)
+        self.assertIn("Authorization header was", out)
+        for i in range(0, len(tok) - 8):
+            self.assertNotIn(tok[i:i + 8], out)
+
+    def test_scrub_constraints_still_hold(self):
+        keep = [
+            "Uabcdef0123456789abcdef0123456789 與 C0123456789abcdef0123456789abcdef 進群",
+            "File \"/usr/local/lib/python3/site-packages/requests/sessions.py\", line 589, in request",
+            "/opt/render/project/src/scripts/handlers/media_downloader/core.py failed",
+            "2026-12-06T10:20:30+08:00 run line-group-bot-state-sync-2026-12-06 ok",
+            "retry id 123e4567-e89b-12d3-a456-426614174000 ok",
+            "請問 key 是什麼 password 又是什麼？token 用完了",
+            "URL 編碼 %E5%8F%B0%E5%8C%97 與 100%25 都正常",
+        ]
+        for s in keep:
+            with self.subTest(s=s[:40]):
+                self.assertEqual(alerts.scrub_secrets(s), s)
+
+    def test_scrub_idempotent_on_new_shapes(self):
+        samples = [
+            "https%3A%2F%2Fx.example.com%2Fa%3Fapikey%3Dabcd1234efgh5678",
+            "key=abcd1234\nefgh5678ijkl", "password=p@ss w0rd!", 'password="a b" x',
+            "GOCSPX-FakeFakeFake_0123456789abcd ya29.a0FakeFake-1234_abcd-EFGH-5678",
+            "Zx9fK2vQ8pLmN3bR7tY1wE5uI0oP4aS6dF8gH2jK7lZ+c/V/B1nM9qW3eR5tY7uI0oP4=",
+            "%253D %3D%3D", "token=abc\n\n\nxyz",
+        ]
+        for s in samples:
+            with self.subTest(s=s[:40]):
+                once = alerts.scrub_secrets(s)
+                self.assertEqual(alerts.scrub_secrets(once), once)
+
+    def test_scrub_hostile_input_stays_fast(self):
+        import time
+        for unit in ("%3D%3F%26%2F%3A", "key=a\n", "password=" + "x y ", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p-",
+                     "***\na1b2c3d4\n", "/a1/B", "x=1&"):
+            text = (unit * (500_000 // len(unit) + 1))[:500_000]
+            t0 = time.perf_counter()
+            alerts.scrub_secrets(text)
+            self.assertLess(time.perf_counter() - t0, 1.0, unit)
+
     def test_long_text_capped(self):
         out = alerts.scrub_secrets("家" * 20000)
         self.assertLessEqual(len(out), alerts.SCRUB_MAX_LEN + 20)

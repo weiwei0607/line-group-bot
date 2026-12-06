@@ -37,8 +37,23 @@ class EndpointsHardening(unittest.TestCase):
                 self.assertNotIn("secret-internal", r.get_data(as_text=True))
             rg.assert_not_called()
 
+    def test_health_degraded_when_sqlite_cannot_open(self):
+        import sqlite3
+        import state
+        with mock.patch.object(state.sqlite3, "connect",
+                               side_effect=sqlite3.OperationalError("unable to open /var/secret/x.db")):
+            for p in ("/", "/health"):
+                r = self.c.get(p)
+                self.assertEqual(r.status_code, 503)
+                self.assertEqual(r.get_json(), {"status": "degraded"})
+                self.assertNotIn("secret", r.get_data(as_text=True))
+
+    def test_health_ok_with_real_db(self):
+        r = self.c.get("/health")
+        self.assertEqual((r.status_code, r.get_json()), (200, {"status": "ok"}))
+
     def test_health_failure_hides_exception_text(self):
-        with mock.patch("state.kv_get", side_effect=RuntimeError("/var/secret/path.db")):
+        with mock.patch("state._conn", side_effect=RuntimeError("/var/secret/path.db")):
             r = self.c.get("/health")
         self.assertEqual(r.status_code, 503)
         self.assertEqual(r.get_json(), {"status": "degraded"})

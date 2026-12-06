@@ -289,8 +289,14 @@ def cron_tick():
 def health():
     """公開健康檢查：只查本機 SQLite，不對外連線，也不回任何例外文字或內部網址。"""
     try:
-        from state import kv_get
-        kv_get("__health__")
+        # kv_get 會吞掉 sqlite3.Error，檢查不出東西；這裡直接用 state 的連線函式跑 SELECT 1，
+        # 連線已帶 busy_timeout，不會卡死。with 只管交易，連線要自己關。
+        import state
+        conn = state._conn()
+        try:
+            conn.execute("SELECT 1").fetchone()
+        finally:
+            conn.close()
     except Exception as exc:
         logger.warning("health check failed: %s", type(exc).__name__)
         return {"status": "degraded"}, 503
