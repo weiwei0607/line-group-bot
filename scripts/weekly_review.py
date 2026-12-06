@@ -4,6 +4,7 @@
 支援：沒設目標、單一目標、多目標
 """
 
+import os
 import sys
 
 import goal_tracker
@@ -11,28 +12,67 @@ from goal_tracker import (
     get_cycle_info, get_goals, get_checkin_stats,
     get_checkin_log, get_completed_goals,
     get_cycle_total, _goal_keyword, _goal_days_from_log,
-    is_goal_completed, _now,
+    is_goal_completed, _now, TW_TZ,
 )
 from utils import call_gemini, send_line_message
 from config import MEMBERS
 
 
-def main():
-    cycle_id, day, _ = get_cycle_info()
-    total_days = get_cycle_total(cycle_id)
-    # 完成率的分母用「已經過的天數」；用整個週期天數的話，週期剛開始時全勤也只有 20%
-    elapsed = max(1, min(day, total_days))
+MARKER_KEY = "weekly_review_last_run"
+RUN_WEEKDAY = 6  # 週日（台北）
+
+
+class WeeklyReviewError(Exception):
+    """run() 失敗（Sheets 讀不到、LINE 拒收）；訊息就是 CLI 要印的那一行"""
+
+
+def _taipei(now):
+    if now is None:
+        return _now()
+    if now.tzinfo is None:
+        return now.replace(tzinfo=TW_TZ)
+    return now.astimezone(TW_TZ)
+
+
+def _force_run():
+    return os.environ.get("FORCE_RUN", "").strip().lower() in ("1", "true", "yes")
+
+
+def _read_marker(key, today):
+    """讀今天的執行標記。get_setting 讀取失敗會回 None（看起來像「還沒跑」，接著就會重複推播），
+    所以不是今天時先用 sheets_preflight 確認讀得到、再讀一次；讀不到就丟 SheetsUnavailable。"""
+    value = goal_tracker.get_setting(key)
+    if value == today:
+        return value
+    goal_tracker.sheets_preflight()
+    return goal_tracker.get_setting(key)
+
+
+def run(now=None, *, force=False) -> str:
+    """推一次週末覆盤。回傳 "sent" / "already" / "skipped"；失敗丟 WeeklyReviewError。
+    force=True 只跳過「今天是不是週日」的檢查，當天已推過的標記照樣擋。"""
+    now = _taipei(now)
+    today = now.strftime("%Y-%m-%d")
+    if not force and now.weekday() != RUN_WEEKDAY:
+        print(f"weekly_review only runs on Sunday (Taipei); today is {today}, skipping. "
+              "(set FORCE_RUN=1 to override)")
+        return "skipped"
 
     # 讀取失敗時非 strict 的讀取會回空 dict，看起來就像「大家都沒設目標／沒打卡」。
     # preflight 只證明讀得到一次，所以之後每一次讀取也都用 strict，任何一次失敗就整則不發
     try:
-        goal_tracker.sheets_preflight()
+        if _read_marker(MARKER_KEY, today) == today:
+            print(f"weekly_review already ran on {today}, skipping.")
+            return "already"
+        cycle_id, day, _ = get_cycle_info(now)
+        total_days = get_cycle_total(cycle_id)
+        # 完成率的分母用「已經過的天數」；用整個週期天數的話，週期剛開始時全勤也只有 20%
+        elapsed = max(1, min(day, total_days))
         goals = get_goals(cycle_id, strict=True)
         stats = get_checkin_stats(cycle_id, strict=True)
         log = get_checkin_log(cycle_id, strict=True)
     except goal_tracker.SheetsUnavailable as exc:
-        print(f"Sheets unavailable, nothing sent: {exc}")
-        sys.exit(1)
+        raise WeeklyReviewError(f"Sheets unavailable, nothing sent: {exc}") from exc
     completed = get_completed_goals(cycle_id)
 
     # 統計每個人
@@ -133,9 +173,19 @@ def main():
 
     msg = polished or stats_text
     if send_line_message(msg) is False:
-        print("Weekly review: LINE push failed")
+        raise WeeklyReviewError("Weekly review: LINE push failed")
+    print(f"Weekly review sent at {now.strftime('%H:%M')}")
+
+    goal_tracker.set_setting(MARKER_KEY, today)
+    return "sent"
+
+
+def main():
+    try:
+        run(force=_force_run())
+    except WeeklyReviewError as exc:
+        print(exc)
         sys.exit(1)
-    print(f"Weekly review sent at {_now().strftime('%H:%M')}")
 
 
 if __name__ == "__main__":

@@ -2,13 +2,15 @@ import os
 import sys
 import requests
 
-BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+from datetime import datetime
+
+# 金鑰一律在執行時才讀：web process 常駐時也會 import 這個模組，
+# import 時讀 os.environ["..."] 會在沒設定時直接讓 import 失敗，測試也改不動
 
 def get_homework():
     """成功回傳文字，失敗回傳 None（呼叫端不發送、直接結束）。"""
-    if not GEMINI_API_KEY:
+    gemini_api_key = os.environ.get("GEMINI_API_KEY", "")
+    if not gemini_api_key:
         print("GEMINI_API_KEY not set")
         return None
     try:
@@ -42,7 +44,7 @@ def get_homework():
             }]
         }
         resp = requests.post(
-            url, json=payload, headers={"x-goog-api-key": GEMINI_API_KEY}, timeout=15
+            url, json=payload, headers={"x-goog-api-key": gemini_api_key}, timeout=15
         )
         if resp.status_code != 200:
             print(f"Weekly homework generation failed: HTTP {resp.status_code}")
@@ -54,24 +56,74 @@ def get_homework():
         print(f"Weekly homework generation failed: {type(e).__name__}")
         return None
 
-if __name__ == "__main__":
-    from datetime import datetime, timezone, timedelta
-    from goal_tracker import get_setting, set_setting, TW_TZ
-    today = datetime.now(TW_TZ).strftime("%Y-%m-%d")
-    if get_setting("weekly_homework_last_run") == today:
-        print(f"Weekly homework already ran on {today}, skipping.")
-        exit(0)
+MARKER_KEY = "weekly_homework_last_run"
+RUN_WEEKDAY = 0  # Monday（台北）
 
-    homework = get_homework()
-    if not homework:
+
+class WeeklyHomeworkError(Exception):
+    """run() 失敗（Sheets 讀不到、生成失敗、Telegram 拒收）。
+    message 是 CLI 要印的那一行；None 表示原因已經由 get_homework() 印過了。"""
+
+    def __init__(self, message=None):
+        super().__init__(message or "Weekly homework generation failed")
+        self.message = message
+
+
+def _taipei(now, tw_tz):
+    if now is None:
+        return datetime.now(tw_tz)
+    if now.tzinfo is None:
+        return now.replace(tzinfo=tw_tz)
+    return now.astimezone(tw_tz)
+
+
+def _force_run():
+    return os.environ.get("FORCE_RUN", "").strip().lower() in ("1", "true", "yes")
+
+
+def _read_marker(goal_tracker, key, today):
+    """讀今天的執行標記。get_setting 讀取失敗會回 None（看起來像「還沒跑」，接著就會重複推播），
+    所以不是今天時先用 sheets_preflight 確認讀得到、再讀一次；讀不到就丟 SheetsUnavailable。"""
+    value = goal_tracker.get_setting(key)
+    if value == today:
+        return value
+    goal_tracker.sheets_preflight()
+    return goal_tracker.get_setting(key)
+
+
+def run(now=None, *, force=False) -> str:
+    """推一次（Telegram，只給 owner）。回傳 "sent" / "already" / "skipped"；失敗丟 WeeklyHomeworkError。
+    force=True 只跳過星期檢查，當天已推過的標記照樣擋。"""
+    import goal_tracker
+    now = _taipei(now, goal_tracker.TW_TZ)
+    today = now.strftime("%Y-%m-%d")
+    if not force and now.weekday() != RUN_WEEKDAY:
+        print(f"weekly_homework only runs on Monday (Taipei); today is {today}, skipping. "
+              "(set FORCE_RUN=1 to override)")
+        return "skipped"
+
+    try:
+        if _read_marker(goal_tracker, MARKER_KEY, today) == today:
+            print(f"Weekly homework already ran on {today}, skipping.")
+            return "already"
+    except goal_tracker.SheetsUnavailable as exc:
+        raise WeeklyHomeworkError(f"Sheets unavailable, nothing sent: {exc}") from exc
+
+    bot_token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID", "")
+    if not bot_token or not chat_id:
+        raise WeeklyHomeworkError("TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID not set")
+
+    content = get_homework()
+    if not content:
         # 生成失敗就不發、也不標記已執行，讓 workflow 顯示失敗
-        sys.exit(1)
+        raise WeeklyHomeworkError()
 
     message = (
         "📋 本週語言作業來囉！\n\n"
         "完成後傳給 Claude Code 批改，週日會有小測驗。\n\n"
         "━━━━━━━━━━━━━━━\n\n"
-        + homework
+        + content
     )
 
     if len(message) > 4096:
@@ -79,15 +131,27 @@ if __name__ == "__main__":
 
     try:
         tg_resp = requests.post(
-            f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-            data={"chat_id": CHAT_ID, "text": message},
+            f"https://api.telegram.org/bot{bot_token}/sendMessage",
+            data={"chat_id": chat_id, "text": message},
             timeout=10,
         )
     except Exception as e:
-        # 例外訊息會帶含 bot token 的 URL，只印型別
-        print(f"Weekly homework Telegram send failed: {type(e).__name__}")
-        sys.exit(1)
+        # 例外訊息會帶含 bot token 的 URL，只留型別；from None 讓 traceback 也不帶原例外
+        raise WeeklyHomeworkError(f"Weekly homework Telegram send failed: {type(e).__name__}") from None
     if not tg_resp.ok:
-        print(f"Weekly homework Telegram send failed: HTTP {tg_resp.status_code}")
+        raise WeeklyHomeworkError(f"Weekly homework Telegram send failed: HTTP {tg_resp.status_code}")
+    goal_tracker.set_setting(MARKER_KEY, today)
+    return "sent"
+
+
+def main():
+    try:
+        run(force=_force_run())
+    except WeeklyHomeworkError as exc:
+        if exc.message:
+            print(exc.message)
         sys.exit(1)
-    set_setting("weekly_homework_last_run", today)
+
+
+if __name__ == "__main__":
+    main()
