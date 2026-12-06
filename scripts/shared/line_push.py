@@ -6,7 +6,10 @@ import os
 import logging
 import requests
 import time
+import uuid
 from linebot.v3.messaging import Configuration
+
+from shared.alerts import scrub_secrets
 
 logger = logging.getLogger(__name__)
 
@@ -141,6 +144,7 @@ def _telegram_alert(msg: str):
     chat_id = os.environ.get("TELEGRAM_CHAT_ID", "")
     if not token or not chat_id:
         return
+    msg = scrub_secrets(msg)
     try:
         requests.post(
             f"https://api.telegram.org/bot{token}/sendMessage",
@@ -151,23 +155,41 @@ def _telegram_alert(msg: str):
         pass
 
 
+def _short_to(to: str) -> str:
+    """log／告警裡的收件者：群組 id 照舊印前 20 字（方便搜 log），user id 只留類型字母和末 4 碼"""
+    if to.startswith("U"):
+        return "U…" + to[-4:]
+    return to[:20] + "..."
+
+
 def push_messages(to: str, messages: list):
     if not to or not messages:
         return
-    try:
-        resp = _retry_http(
-            lambda: requests.post(
-                "https://api.line.me/v2/bot/message/push",
-                headers={
-                    "Authorization": f"Bearer {_CHANNEL_ACCESS_TOKEN}",
-                    "Content-Type": "application/json",
-                },
-                json={"to": to, "messages": messages},
-                timeout=30,
-            )
+    # 同一則推播的每次重試都帶同一把 retry key：第一次其實已送達（只是逾時）時，
+    # LINE 不會再送一次，而是回 409。reply 不支援這個 header，不要加過去。
+    retry_key = str(uuid.uuid4())
+    attempts = [0]
+
+    def _post():
+        attempts[0] += 1
+        return requests.post(
+            "https://api.line.me/v2/bot/message/push",
+            headers={
+                "Authorization": f"Bearer {_CHANNEL_ACCESS_TOKEN}",
+                "Content-Type": "application/json",
+                "X-Line-Retry-Key": retry_key,
+            },
+            json={"to": to, "messages": messages},
+            timeout=30,
         )
-        if resp is not None and resp.status_code not in (200, 201):
-            short_to = to[:20] + "..."
+
+    try:
+        resp = _retry_http(_post)
+        if resp is not None and resp.status_code == 409 and attempts[0] > 1:
+            logger.warning("[LINE_PUSH] 409 on retry %s, first attempt was accepted", attempts[0])
+            _record_sent(resp, messages, to if to.startswith("C") else None)
+        elif resp is not None and resp.status_code not in (200, 201):
+            short_to = _short_to(to)
             msg = f"[LINE_PUSH] status={resp.status_code} to={short_to}"
             logger.warning(msg)
             print(msg)
@@ -176,7 +198,7 @@ def push_messages(to: str, messages: list):
             elif resp.status_code >= 500:
                 _telegram_alert(f"⚠️ LINE API 伺服器錯誤（{resp.status_code}）\nto={short_to}")
         else:
-            short_to = to[:20] + "..."
+            short_to = _short_to(to)
             logger.info("[LINE_PUSH] start to=%s len=%d", short_to, len(str(messages)))
             _record_sent(resp, messages, to if to.startswith("C") else None)
     except Exception as exc:

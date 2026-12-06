@@ -438,37 +438,92 @@ def get_exchange_rate(text):
 
 # ─── Countdown ────────────────────────────────────────────
 
+# 點分隔的「3.5」緊接單位就是數量，不是 3/5。單位要直接黏在數字後面（中間有空白就是標籤：
+# 「倒數 10.31 萬聖節」）；單字的單位後面不能再接中文字（「1.28年夜飯」「3.14度假」的年、度是詞的開頭）。
+_CD_UNIT_RE = re.compile(
+    r'(?:小時|鐘頭|分鐘|公斤|公里|公分|公尺|公升|個月|(?:kg|km|cm)(?![A-Za-z])|%|％'
+    r'|[分秒斤倍元塊萬千百歲年週周天次杯度折趴](?![\u4e00-\u9fff]))',
+    re.IGNORECASE)
+
+
+def _cd_is_decimal(text, match):
+    """點分隔、沒有年份的「月.日」是不是其實是小數。只看正面證據：
+    是更長數字的一部分、月日超出範圍、或緊接單位。match 的 group(1)、group(3) 是月、日。"""
+    before, after = text[:match.start()], text[match.end():]
+    m, d = int(match.group(1)), int(match.group(3))
+    if re.search(r'[\d.]$', before) or re.match(r'[\d.]', after):
+        return True  # 55.5 的一部分、1.2.3 版本號
+    if not (1 <= m <= 12 and 1 <= d <= 31):
+        return True
+    return bool(_CD_UNIT_RE.match(after))
+
+
+def _next_feb29(today):
+    from datetime import date as date_type
+    year = today.year
+    while True:
+        try:
+            nxt = date_type(year, 2, 29)
+            if nxt >= today:
+                return nxt
+        except ValueError:
+            pass
+        year += 1
+
+
 def handle_countdown(text):
+    """回倒數文字；句子裡的數字其實是小數（「體重還有幾天能減到55.5」）且不是「倒數」開頭時回 None（不回話）。"""
     from datetime import date as date_type
     from goal_tracker import _now, TW_TZ
     now = _now()
 
-    patterns = [
-        (r'(\d{4})[/\-.](\d{1,2})[/\-.](\d{1,2})', 3),
-        (r'(\d{1,2})[/\-.](\d{1,2})', 2),
-    ]
     target = None
     label = ""
-    for pattern, groups in patterns:
-        match = re.search(pattern, text)
-        if match:
-            g = match.groups()
+    no_leap_year = None
+    saw_decimal = False
+    match = re.search(r'(\d{4})[/\-.](\d{1,2})[/\-.](\d{1,2})', text)
+    if match:
+        g = match.groups()
+        try:
+            target = date_type(int(g[0]), int(g[1]), int(g[2]))
+            label = f"{g[1]}/{g[2]}"
+        except ValueError:
+            if (int(g[1]), int(g[2])) == (2, 29):
+                no_leap_year = int(g[0])
+    else:
+        for match in re.finditer(r'(\d{1,2})([/\-.])(\d{1,2})', text):
+            if match.group(2) == "." and _cd_is_decimal(text, match):
+                saw_decimal = True
+                continue
+            g = (match.group(1), match.group(3))
+            y = now.year
+            m, d = int(g[0]), int(g[1])
             try:
-                if groups == 3:
-                    target = date_type(int(g[0]), int(g[1]), int(g[2]))
-                    label = f"{g[1]}/{g[2]}"
-                else:
-                    y = now.year
-                    m, d = int(g[0]), int(g[1])
-                    target = date_type(y, m, d)
-                    if target < now.date():
-                        target = date_type(y + 1, m, d)
-                    label = f"{m}/{d}"
+                target = date_type(y, m, d)
+                if target < now.date():
+                    target = date_type(y + 1, m, d)
+                label = f"{m}/{d}"
             except ValueError:
-                pass
+                if (m, d) == (2, 29):
+                    # 下一個二月所在的年份有 2/29 就照常倒數（2027 年底問 → 2028/2/29），沒有才說明
+                    feb_year = y if now.month <= 2 else y + 1
+                    nxt = _next_feb29(now.date())
+                    if nxt.year == feb_year:
+                        target, label = nxt, "2/29"
+                    else:
+                        no_leap_year = feb_year
             break
 
+    if no_leap_year is not None:
+        nxt = _next_feb29(now.date())
+        days = (nxt - now.date()).days
+        wd = "一二三四五六日"[nxt.weekday()]
+        return (f"{no_leap_year}年沒有 2/29（不是閏年），下一個 2/29 是 "
+                f"{nxt.year}年{nxt.month}月{nxt.day}日 星期{wd}，還有 {days} 天 📅")
+
     if not target:
+        if saw_decimal and not re.match(r'\s*(?:@?小棉襖[\s,，:：]*)?倒數', text):
+            return None
         return "格式：倒數 2026/12/25 或 倒數 12/25"
 
     days = (target - now.date()).days
@@ -1003,7 +1058,21 @@ def _extract_city(text: str) -> str | None:
     found = [(rest.find(c), -len(c), c) for c in _CITY_MAP if c in rest]
     if found:
         return min(found)[2]
+    # 「墾丁明天會下雨嗎」沒有「天氣」兩個字，_free_text_place 不會猜；
+    # 這幾個地名「XX天氣」本來就照字面拿去查，這裡只是不必等「天氣」兩個字。
+    # 地名要在天氣字眼前面（「天氣好熱屏東」不算）。
+    wx = _PLACE_WX_RE.search(rest)
+    found = [(rest.find(c), c) for c in _TW_LITERAL_PLACES
+             if c in rest and (not wx or rest.find(c) < wx.start())]
+    if found:
+        return min(found)[1]
     return _free_text_place(rest)
+
+
+# 不在 TW_CITIES 的台灣地名，照字面查（跟「墾丁天氣」走同一條 geocoding 路）。
+# 只收既有測試已經用「XX天氣」驗過照字面查的；彰化另有既有測試要它維持台北，沒加。
+_TW_LITERAL_PLACES = ("墾丁", "屏東", "澎湖", "金門", "苗栗", "南投")
+_PLACE_WX_RE = re.compile(r"天氣|雨|傘|氣溫|溫度|冷|熱|晴|陰|風|雪")
 
 
 def _free_text_place(rest: str) -> str | None:

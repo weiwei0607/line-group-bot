@@ -35,6 +35,8 @@ def handle_audio(event, configuration):
         return
 
     reply_text(reply_token, "🎵 辨識中，請稍候...")
+    # 結果送回發問的聊天室（1:1 私訊不能推進家庭群組）
+    source = event.source
 
     def _run():
         # 背景執行緒的例外沒人接，不處理的話使用者只會看到「辨識中」就沒下文
@@ -42,12 +44,12 @@ def handle_audio(event, configuration):
             from api_helpers import shazam_identify
             from commands import _push_messages
             result = shazam_identify(audio_bytes)
-            _push_messages([{"type": "text", "text": result}])
+            _push_messages([{"type": "text", "text": result}], source=source)
         except Exception as exc:
             logging.warning("shazam thread failed: %s", type(exc).__name__)
             try:
                 from commands import _push_messages
-                _push_messages([{"type": "text", "text": "🎵 辨識失敗，請稍後再試 😢"}])
+                _push_messages([{"type": "text", "text": "🎵 辨識失敗，請稍後再試 😢"}], source=source)
             except Exception as exc2:
                 logging.warning("shazam error push failed: %s", type(exc2).__name__)
 
@@ -79,20 +81,31 @@ def handle_image(event, configuration):
     if user_id and remove_bg_get(user_id):
         remove_bg_set(user_id, False)
         reply_text(reply_token, "🖼️ 去背處理中，請稍候...")
+        # 結果送回發問的聊天室（1:1 私訊的照片不能推進家庭群組）
+        source = event.source
 
         def _do_remove_bg():
-            from api_helpers import remove_background
-            from commands import _push_messages
-            result_url = remove_background(img_bytes)
-            if result_url:
-                _push_messages([
-                    {"type": "text", "text": "✅ 去背完成！"},
-                    {"type": "image",
-                     "originalContentUrl": result_url,
-                     "previewImageUrl": result_url},
-                ])
-            else:
-                _push_messages([{"type": "text", "text": "去背失敗，請稍後再試 😢"}])
+            # 背景執行緒的例外沒人接，不處理的話使用者只會看到「處理中」就沒下文
+            try:
+                from api_helpers import remove_background
+                from commands import _push_messages
+                result_url = remove_background(img_bytes)
+                if result_url:
+                    _push_messages([
+                        {"type": "text", "text": "✅ 去背完成！"},
+                        {"type": "image",
+                         "originalContentUrl": result_url,
+                         "previewImageUrl": result_url},
+                    ], source=source)
+                else:
+                    _push_messages([{"type": "text", "text": "去背失敗，請稍後再試 😢"}], source=source)
+            except Exception as exc:
+                logging.warning("remove_bg thread failed: %s", type(exc).__name__)
+                try:
+                    from commands import _push_messages
+                    _push_messages([{"type": "text", "text": "去背失敗，請稍後再試 😢"}], source=source)
+                except Exception as exc2:
+                    logging.warning("remove_bg error push failed: %s", type(exc2).__name__)
 
         threading.Thread(target=_do_remove_bg, daemon=True).start()
         return

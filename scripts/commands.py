@@ -36,7 +36,7 @@ from handlers.goals import (
     handle_cycle_progress, handle_today_checkins, handle_last_cycle,
     handle_suggest_goals,
 )
-from handlers.todos import handle_add_todo, handle_view_todos, handle_complete_todo
+from handlers.todos import handle_add_todo, handle_view_todos, handle_complete_todo, is_unspaced_reminder
 from handlers.quick_replies import (
     handle_leave, handle_overtime, handle_tired,
     handle_food, handle_travel, handle_japanese_question,
@@ -294,6 +294,19 @@ _CHECKIN_CHAT_RE = re.compile(
     r'^打卡(?=[^嗎沒呢?？]*[嗎沒呢?？])\s*(?:成功|完成|好|過)?[\s!！。.~～，,]*[了沒有嗎吧呢啊喔哦耶啦嘛呀囉?？]'
     r'[了沒有嗎吧呢啊喔哦耶啦嘛呀囉\s?？!！。.~～，,]*$')
 _CHECKIN_HINT = "要打卡請輸入「打卡 今天做了什麼」\n想看今天誰打卡了，輸入「今日打卡」😊"
+# 整句就只是在問打卡怎麼用／有沒有用，才回提示不記錄（原本會記成內容「怎麼打」的打卡）。
+# 後面多了任何內容（「打卡怎麼樣都要跑完5公里」「打卡的格式練習完成」）都照舊記錄。
+_CHECKIN_ASK_RE = re.compile(
+    r'^打卡(?:'
+    r'(?:要|該|應該|到底)?(?:怎麼|怎樣|如何)(?:用|打|寫|使用|弄|補打?)?'
+    r'|的(?:格式|指令|方法|方式|用法)(?:是什麼|是啥)?'
+    r'|(?:的時候)?要(?:寫|打|輸入)什麼'
+    r'|是(?:什麼|啥|幹嘛)'
+    r'|有(?:用|效)(?:嗎|沒有?)'
+    r')[嗎呢啊\s?？!！。.~～]*$')
+# 「打卡機壞了」講的是打卡機，不是打卡；只認明顯在講機器的字，
+# 「打卡機能訓練30分鐘」「打卡機場跑步」「打卡機在跑步機旁邊 跑了30分鐘」照舊記錄
+_CHECKIN_MACHINE_RE = re.compile(r'^打卡機(?=[壞好又怎不故當]|在哪|在那)')
 
 # 「叫我＋常見動作／時間」是在講話，不是改暱稱（暱稱是目標／打卡的 key，改錯會對不上）
 _NICK_DENY_RE = re.compile(
@@ -328,6 +341,16 @@ _COUNTDOWN_DATE_RE = re.compile(_DISPATCH_DATE)
 
 # 「[日期]…嗎」要再帶到跟天氣有關的字才算問天氣（「明天有空嗎」不是）
 _WEATHER_HINT_RE = re.compile(r'冷|熱|涼|暖|雨|晴|陰|風|雪|傘|外套|穿|曬|太陽|濕|悶')
+# 整句就只是講天氣的陳述（「記得帶傘」「外面在下雨」「今天天氣真好」）才不回預報；
+# 多了地點、日期、問句或第二個子句（「天氣好熱 高雄明天天氣」「下雨了沒」）都照舊回天氣。
+# 「天氣真好」後面只放行「我們／大家…」開頭、又不帶天氣字或疑問的聊天
+_WEATHER_CHAT_RE = re.compile(
+    r'(?:'
+    r'(?:大家|出門|要)?記得(?:要)?帶傘'
+    r'|(?:外面)?(?:正?在下雨了?|下雨了)'
+    r'|(?:今天|昨天|上星期[天日]|上禮拜[天日]|上週日)?天氣(?:真|很|超|好|蠻|挺)?(?:好|棒|讚|不錯)(?!像)'
+    r'(?:(?:我們|大家|一起)(?:(?!天氣|雨|傘|氣溫|溫度|穿|冷|熱|查|預報|嗎|呢|[?？]).)*)?'
+    r')[喔哦啊耶欸啦呀唷～~！!。.\s]*')
 
 _BMI_USAGE = "請傳「BMI 身高 體重」\n例：BMI 165 55"
 
@@ -348,12 +371,63 @@ def _dispatch_keyword_leads(text: str) -> bool:
     return True
 
 
-def _push_messages(messages: list):
-    """Push messages to the default group."""
-    gid = os.environ.get("LINE_GROUP_ID", "")
-    if gid:
-        from line_push import push_messages
-        push_messages(gid, messages)
+_NO_SOURCE = object()
+
+
+def _origin_id(source):
+    """請求是從哪個聊天室來的：群組／多人聊天室回該 id，1:1 回本人 user_id；判斷不出來回 None"""
+    for attr in ("group_id", "room_id", "user_id"):
+        value = getattr(source, attr, None)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def _push_messages(messages: list, source=_NO_SOURCE):
+    """Push messages to the default group, or back to the chat that `source` came from."""
+    if source is _NO_SOURCE:
+        gid = os.environ.get("LINE_GROUP_ID", "")
+        if gid:
+            from line_push import push_messages
+            push_messages(gid, messages)
+        return
+    to = _origin_id(source)
+    if not to:
+        # 不知道該回哪裡時寧可不送：私訊的內容不能退回去推到家庭群組
+        _logging.warning("delayed push dropped: request origin unknown")
+        return
+    from line_push import push_messages
+    push_messages(to, messages)
+
+
+def _async_push_back(source, reply_token: str, placeholder: str, fn, *args):
+    """跟 _async_push 一樣先回 placeholder、背景跑 fn 再推播，但結果送回發問的聊天室。
+    家庭群組的請求原封不動交給 _async_push（行為與先前完全相同）。"""
+    to = _origin_id(source)
+    if to and to == os.environ.get("LINE_GROUP_ID", "").strip():
+        _async_push(reply_token, placeholder, fn, *args)
+        return
+    from line_push import reply_text as _rt
+    _rt(reply_token, placeholder)
+
+    def _run():
+        try:
+            result = fn(*args)
+            if isinstance(result, tuple):
+                text_r, img_r = result[0], result[1] if len(result) > 1 else None
+            else:
+                text_r, img_r = result, None
+            msgs = []
+            if text_r:
+                msgs.append({"type": "text", "text": str(text_r)[:4900]})
+            if img_r:
+                msgs.append({"type": "image", "originalContentUrl": img_r, "previewImageUrl": img_r})
+            if msgs:
+                _push_messages(msgs, source=source)
+        except Exception as exc:
+            _logging.warning("async push (origin) failed: %s", type(exc).__name__)
+            send_telegram_alert(f"async_push 失敗：{type(exc).__name__}")
+    threading.Thread(target=_run, daemon=True).start()
 
 
 def _source_allowed(source) -> bool:
@@ -445,19 +519,25 @@ def handle_message(event):
             reply(reply_token, disp_text)
         return
 
+    # 聊天記錄、對話記憶、最後活動時間都是群組共用（週回顧、每日總結、@ 對話的上下文、沉默偵測），
+    # 1:1 私訊不寫進去，否則私下講的話會出現在群組
+    in_group = bool(group_id)
+
     # Update last activity + log message in background
-    threading.Thread(target=update_last_activity, daemon=True).start()
+    if in_group:
+        threading.Thread(target=update_last_activity, daemon=True).start()
 
     reply_text = None
     reply_image_url = None
     was_conversation = False
 
     member_label = get_member_label(group_id, user_id)
-    _remember(member_label, text)
-    if _should_log(text):
-        threading.Thread(
-            target=_log_and_compact, args=(member_label, text), daemon=True
-        ).start()
+    if in_group:
+        _remember(member_label, text)
+        if _should_log(text):
+            threading.Thread(
+                target=_log_and_compact, args=(member_label, text), daemon=True
+            ).start()
 
     # ── 記事本 & 連結庫 ──
     if handle_notebook_command(reply_token, text, member_label, reply):
@@ -621,7 +701,7 @@ def handle_message(event):
         if logs:
             sample = logs[-80:]
             chat_text = "\n".join(f"{n}：{m}" for n, m in sample)
-            _async_push(reply_token, "📝 Gemini 整理中...", lambda: call_gemini(
+            _async_push_back(source, reply_token, "📝 Gemini 整理中...", lambda: call_gemini(
                 f"以下是朋友群最近一週的聊天記錄（節選）：\n{chat_text}\n\n"
                 "請用輕鬆幽默的語氣，100字以內，整理這週大家聊了什麼、有什麼有趣的事，繁體中文。"
             ) or "這週大家都很忙，聊得不多 😅")
@@ -682,10 +762,10 @@ def handle_message(event):
             reply_text = "\n".join(lines)
 
     # ── 十日目標：打卡 ──
-    elif _CHECKIN_CHAT_RE.match(text):
+    elif _CHECKIN_CHAT_RE.match(text) or _CHECKIN_ASK_RE.match(text):
         reply_text = _CHECKIN_HINT
 
-    elif text.startswith("打卡") and text != "打卡進度":  # 「打卡進度」只會在等翻譯內容時走到這裡
+    elif text.startswith("打卡") and text != "打卡進度" and not _CHECKIN_MACHINE_RE.match(text):  # 「打卡進度」只會在等翻譯內容時走到這裡
         try:
             cycle_id, _, _ = get_cycle_info()
             goals_dict = get_goals(cycle_id)
@@ -735,8 +815,9 @@ def handle_message(event):
 
     # ── 趣味功能（fallback for partial matches not caught by dispatch）──
     # ── 待辦 ──
-    elif re.match(r'^提醒(我|\s)', text):
-        reply_text = handle_add_todo(member_label, text)
+    # 「提醒太后明天買菜」：沒空白時只認「成員名＋日期／時段」，其他照舊當聊天
+    elif re.match(r'^提醒(我|\s)', text) or is_unspaced_reminder(text):
+        reply_text = handle_add_todo(member_label, text, private=not in_group)
 
 
     elif re.match(r'^完成待辦', text):
@@ -750,16 +831,22 @@ def handle_message(event):
 
     # ── 摘要 ──
     elif m := re.match(r'^摘要\s*(.+)$', text, re.DOTALL):
-        reply_text = fetch_tldr(m.group(1).strip())
+        tldr_arg = m.group(1).strip()
+        # 網址後面只補一句短話（「幫我看」「謝謝」）才拿掉；後面貼了文章全文要一起傳，
+        # fetch_tldr 不會自己去抓網址
+        if (um := re.match(r'(https?://\S+)\s+(.*)$', tldr_arg, re.DOTALL)) \
+                and "\n" not in um.group(2) and len(um.group(2)) < 30 and "://" not in um.group(2):
+            tldr_arg = um.group(1)
+        reply_text = fetch_tldr(tldr_arg)
 
     # ── YouTube 搜尋 ──
     elif m := re.match(r'^找影片\s+(.+)$', text, re.MULTILINE):
-        _async_push(reply_token, "🎬 搜尋影片中...", fetch_youtube, m.group(1).strip())
+        _async_push_back(source, reply_token, "🎬 搜尋影片中...", fetch_youtube, m.group(1).strip())
         return
 
     # ── 改寫文案 ──
     elif m := re.match(r'^改寫\s+(.+)$', text, re.DOTALL):
-        _async_push(reply_token, "✍️ 改寫中，請稍候...", rewrite_text, m.group(1).strip())
+        _async_push_back(source, reply_token, "✍️ 改寫中，請稍候...", rewrite_text, m.group(1).strip())
         return
 
     # ── 投票 ──
@@ -781,7 +868,7 @@ def handle_message(event):
         any(k in text for k in ("天氣", "下雨", "會下雨", "帶傘", "氣溫", "溫度", "適合出門", "出門嗎"))
         or (_parse_date_offset(text) and ("嗎" in text or "?" in text or "？" in text)
             and _WEATHER_HINT_RE.search(text))
-    ):
+    ) and not _WEATHER_CHAT_RE.fullmatch(text):
         reply_text = get_weather_v2(text)
 
     # ── 找歌 ──
@@ -829,8 +916,15 @@ def handle_message(event):
         reply_text = q if q else "✨ 今天也要加油！"
 
     # ── 寶可夢詳細 ──
-    elif m := re.match(r'^寶可夢\s*(.+)$', text, re.MULTILINE):
-        result = fetch_pokemon_detail(m.group(1).strip())
+    # 整句只是「寶可夢好好玩／好可愛／是什麼」這種聊天才不查；其餘照舊（中文名會回「找不到…」提示）
+    elif (m := re.match(r'^寶可夢\s*(.+)$', text, re.MULTILINE)) and not re.fullmatch(
+            r'寶可夢(?:(?:好|很|超|真|太|也太|蠻)?(?:好玩|可愛|好看|好笑|無聊|厲害)|是什麼)'
+            r'[了耶啊喔欸啦呀\s?？!！。.~～]*', text):
+        poke_arg = m.group(1).strip()
+        # 「寶可夢Pikachu!」：英文名後面的標點不是名字的一部分
+        if pm := re.fullmatch(r'([A-Za-z0-9-]+)[!！?？~～。.]+', poke_arg):
+            poke_arg = pm.group(1)
+        result = fetch_pokemon_detail(poke_arg)
         if isinstance(result, tuple):
             reply_text, reply_image_url = result
         else:
@@ -893,7 +987,11 @@ def handle_message(event):
     # ── 食譜 [食材] ──
 
     # ── QR Code ──
-    elif m := re.match(r'^QR\s+(.+)$', text, re.IGNORECASE | re.DOTALL):
+    # 整句只是在問 QR code 在哪／怎麼掃才不做圖；其餘照舊。
+    # 「QR code: 網址」把 code 拿掉直接幫網址做，其他內容照部署版原樣編碼
+    elif (m := re.match(r'^QR\s+(?:code\s*[:：]?\s*(?=https?://|www\.))?(.+)$', text, re.IGNORECASE | re.DOTALL)) \
+            and not re.fullmatch(r'QR\s+codes?(?:\s*(?:在哪[裡裏兒]?|(?:要)?怎麼(?:掃|用|弄|做)?|是什麼|是啥))?'
+                                 r'[\s?？嗎呢啊!！。.~～]*', text, re.IGNORECASE):
         url_or_text = m.group(1).strip()
         qr_text, qr_img = fetch_qr_code(url_or_text)
         reply_text = qr_text
@@ -904,7 +1002,7 @@ def handle_message(event):
     # ── 星座配對 ──
     elif m := re.match(r'^配對星座\s+(\S+)\s+(\S+)$', text):
         s1, s2 = m.group(1).strip(), m.group(2).strip()
-        _async_push(reply_token, "💫 星座配對計算中...", match_zodiac, s1, s2)
+        _async_push_back(source, reply_token, "💫 星座配對計算中...", match_zodiac, s1, s2)
         return
 
 
@@ -912,7 +1010,7 @@ def handle_message(event):
 
     # ── 隨機挑戰 ──
     elif re.search(r'隨機挑戰|幫我想挑戰|給我挑戰', text):
-        _async_push(reply_token, "🎯 出題中...", lambda: call_gemini(
+        _async_push_back(source, reply_token, "🎯 出題中...", lambda: call_gemini(
             "幫我想一個有趣的7天個人小挑戰，適合上班族或學生，具體可執行，"
             "格式：\n🎯 本週挑戰：[挑戰名稱]\n\n每天要做：[具體行動]\n\n為什麼值得試：[一句話]\n\n加油！"
         ) or "🎯 本週挑戰：每天喝 2000ml 水\n\n每天要做：用水杯計量，睡前確認\n\n為什麼值得試：改善皮膚和精神狀態 💪")

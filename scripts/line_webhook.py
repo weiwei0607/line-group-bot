@@ -287,52 +287,20 @@ def cron_tick():
 @app.route("/")
 @app.route("/health")
 def health():
-    checks = {}
-    # 1. SQLite state DB
+    """公開健康檢查：只查本機 SQLite，不對外連線，也不回任何例外文字或內部網址。"""
     try:
-        from state import kv_get
-        kv_get("__health__")
-        checks["state_db"] = "ok"
-    except Exception as e:
-        checks["state_db"] = f"fail: {e}"
-
-    # 2. LINE API connectivity (lightweight bot info check)
-    try:
-        import requests
-        token = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "")
-        if token:
-            r = requests.get(
-                "https://api.line.me/v2/bot/info",
-                headers={"Authorization": f"Bearer {token}"},
-                timeout=5,
-            )
-            checks["line_api"] = "ok" if r.status_code == 200 else f"warn: {r.status_code}"
-        else:
-            checks["line_api"] = "skip: no token"
-    except Exception as e:
-        checks["line_api"] = f"fail: {e}"
-
-    # 3. Google Sheets token refresh check
-    try:
-        from goal_tracker import _get_token
-        _get_token()
-        checks["sheets"] = "ok"
-    except Exception as e:
-        checks["sheets"] = f"fail: {e}"
-
-    # 4. TTS (edge-tts) availability
-    try:
-        import edge_tts
-        checks["edge_tts"] = "ok"
-    except Exception as e:
-        checks["edge_tts"] = f"fail: {e}"
-
-    # 5. RENDER_EXTERNAL_URL
-    checks["render_url"] = os.environ.get("RENDER_EXTERNAL_URL", "NOT_SET")
-
-    all_ok = all(v == "ok" for k, v in checks.items() if isinstance(v, str) and k != "render_url")
-    status = 200 if all_ok else 503
-    return checks, status
+        # kv_get 會吞掉 sqlite3.Error，檢查不出東西；這裡直接用 state 的連線函式跑 SELECT 1，
+        # 連線已帶 busy_timeout，不會卡死。with 只管交易，連線要自己關。
+        import state
+        conn = state._conn()
+        try:
+            conn.execute("SELECT 1").fetchone()
+        finally:
+            conn.close()
+    except Exception as exc:
+        logger.warning("health check failed: %s", type(exc).__name__)
+        return {"status": "degraded"}, 503
+    return {"status": "ok"}
 
 @app.route("/version")
 def version():
@@ -365,13 +333,16 @@ def _debug_guard():
     /test-push-audio 會真的推播到 LINE 群、/test-ffmpeg 會開 subprocess，
     先前兩個都沒有任何驗證，知道 Render 網址的人就能觸發。
     /test-tts（跑 edge-tts＋ffmpeg）與 /metrics 也走同一道門。
-    現在要帶 ?key= 且對得上 DEBUG_ENDPOINT_KEY 才放行；
+    現在要帶 DEBUG_ENDPOINT_KEY 才放行：`Authorization: Bearer <key>` 或 `?key=<key>`
+    （跟 /cron/tick 同一套判斷，兩者任一對得上就放行）；
     沒設這個環境變數就等於整組關閉。
     """
     expected = os.environ.get("DEBUG_ENDPOINT_KEY", "")
     if not expected:
         abort(404)
-    if not _secret_eq(request.args.get("key", ""), expected):
+    auth = request.headers.get("Authorization", "")
+    bearer = auth[len("Bearer "):].strip() if auth.startswith("Bearer ") else ""
+    if not (_secret_eq(bearer, expected) or _secret_eq(request.args.get("key", ""), expected)):
         abort(404)
 
 
@@ -393,8 +364,9 @@ def test_push_audio():
         push_messages(target, [AudioMessage(original_content_url=audio_url, duration=2000)])
         return {"ok": True, "audio_url": audio_url, "target": target[:30]}
     except Exception as exc:
-        import traceback
-        return {"error": str(exc), "traceback": traceback.format_exc()}, 500
+        # 細節只進 log（類別名），不回給呼叫端
+        logger.error("debug endpoint error: %s", type(exc).__name__)
+        return {"error": type(exc).__name__}, 500
 
 
 @app.route("/test-tts")
@@ -491,8 +463,9 @@ def test_ffmpeg():
                 "stderr": stderr[:500],
             }, 500
     except Exception as exc:
-        import traceback
-        return {"error": str(exc), "traceback": traceback.format_exc()}, 500
+        # 細節只進 log（類別名），不回給呼叫端
+        logger.error("debug endpoint error: %s", type(exc).__name__)
+        return {"error": type(exc).__name__}, 500
 
 
 @app.route("/metrics")

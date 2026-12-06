@@ -313,8 +313,9 @@ class TestImageRateLimit(_MediaTestBase):
 
 class TestAudioThreadFailure(_MediaTestBase):
     def test_success_pushes_result(self):
-        media.handle_audio(_event(self.uid), None)
-        self.push.assert_called_once_with([{"type": "text", "text": "🎵 歌名"}])
+        ev = _event(self.uid)
+        media.handle_audio(ev, None)
+        self.push.assert_called_once_with([{"type": "text", "text": "🎵 歌名"}], source=ev.source)
 
     def test_failure_pushes_one_short_error(self):
         self.api.shazam_identify.side_effect = RuntimeError("boom https://api.example.com/?key=SECRET")
