@@ -169,7 +169,7 @@ class WeatherPlaceTests(unittest.TestCase):
                 self.assertEqual(weather._extract_city(f"{place}明天會下雨嗎"), place)
 
     def test_not_a_place_when_not_leading(self):
-        # 地名在天氣字眼後面不算（既有測試「天氣好熱屏東」）；彰化不在表裡，既有測試要它答台北
+        # 地名在天氣字眼後面不算（既有測試「天氣好熱屏東」）
         for text in ("天氣好熱屏東", "下雨了墾丁好玩嗎", "明天上班要帶傘嗎", "彰化明天會下雨嗎"):
             with self.subTest(text=text):
                 self.assertNotIn(weather._extract_city(text), ("墾丁", "屏東"))
