@@ -440,14 +440,14 @@ def get_exchange_rate(text):
 
 # 點分隔的「3.5」後面接單位就是數量，不是 3/5
 _CD_UNIT_RE = re.compile(
-    r'\s*(?:小時|鐘頭|分鐘|分|秒|公斤|公里|公分|公尺|公升|斤|kg|km|cm|%|％|倍|元|塊|萬|千|百|歲|年|個月|週|周|天|次|杯|度|折|趴|小)',
+    r'\s*(?:小時|鐘頭|分鐘|分|秒|公斤|公里|公分|公尺|公升|斤|kg|km|cm|%|％|倍|元|塊|萬|千|百|歲|年|個月|週|周|天|次|杯|度|折|趴)',
     re.IGNORECASE)
 
 
 def _cd_is_decimal(text, match):
-    """點分隔、沒有年份的「月.日」是不是其實是小數。"""
+    """點分隔、沒有年份的「月.日」是不是其實是小數。match 的 group(1)、group(3) 是月、日。"""
     before, after = text[:match.start()], text[match.end():]
-    m, d = int(match.group(1)), int(match.group(2))
+    m, d = int(match.group(1)), int(match.group(3))
     if re.search(r'[\d.]$', before) or re.match(r'[\d.]', after):
         return True  # 55.5 的一部分、1.2.3 版本號
     if not (1 <= m <= 12 and 1 <= d <= 31):
@@ -455,7 +455,7 @@ def _cd_is_decimal(text, match):
     if _CD_UNIT_RE.match(after):
         return True
     # 個位數的「1.5」最常是小數：要明講「倒數 1.5」或緊接「還有幾天／號／日」才當日期
-    if len(match.group(2)) == 1:
+    if len(match.group(3)) == 1:
         return not (re.search(r'倒數\s*$', before) or re.match(r'\s*(?:還有幾天|[日號])', after))
     return False
 
@@ -494,8 +494,7 @@ def handle_countdown(text):
                 no_leap_year = int(g[0])
     else:
         for match in re.finditer(r'(\d{1,2})([/\-.])(\d{1,2})', text):
-            match_md = re.match(r'(\d{1,2})[/\-.](\d{1,2})', match.group(0))
-            if match.group(2) == "." and _cd_is_decimal(text, _Shifted(match_md, match.start())):
+            if match.group(2) == "." and _cd_is_decimal(text, match):
                 saw_decimal = True
                 continue
             g = (match.group(1), match.group(3))
@@ -1056,7 +1055,21 @@ def _extract_city(text: str) -> str | None:
     found = [(rest.find(c), -len(c), c) for c in _CITY_MAP if c in rest]
     if found:
         return min(found)[2]
+    # 「墾丁明天會下雨嗎」沒有「天氣」兩個字，_free_text_place 不會猜；
+    # 這幾個地名「XX天氣」本來就照字面拿去查，這裡只是不必等「天氣」兩個字。
+    # 地名要在天氣字眼前面（「天氣好熱屏東」不算）。
+    wx = _PLACE_WX_RE.search(rest)
+    found = [(rest.find(c), c) for c in _TW_LITERAL_PLACES
+             if c in rest and (not wx or rest.find(c) < wx.start())]
+    if found:
+        return min(found)[1]
     return _free_text_place(rest)
+
+
+# 不在 TW_CITIES 的台灣地名，照字面查（跟「墾丁天氣」走同一條 geocoding 路）。
+# 只收既有測試已經用「XX天氣」驗過照字面查的；彰化另有既有測試要它維持台北，沒加。
+_TW_LITERAL_PLACES = ("墾丁", "屏東", "澎湖", "金門", "苗栗", "南投")
+_PLACE_WX_RE = re.compile(r"天氣|雨|傘|氣溫|溫度|冷|熱|晴|陰|風|雪")
 
 
 def _free_text_place(rest: str) -> str | None:

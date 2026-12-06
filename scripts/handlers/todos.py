@@ -12,6 +12,10 @@ class ReminderDatePassed(ValueError):
     """日期看得懂，但已經過了（例如週三說「這週一」）。"""
 
 
+class ReminderNoLeapDay(ValueError):
+    """2/29 落在平年。args[0] 是那一年。"""
+
+
 _WEEKDAY_NUM = {"一": 0, "二": 1, "三": 2, "四": 3, "五": 4, "六": 5, "日": 6, "天": 6}
 _WEEKDAY_WORD = r'(?:下下|下|這|本)?(?:週|周|星期|禮拜)[一二三四五六日天]'
 _DATE_WORD = rf'大後天|今天|明天|後天|明日|{_WEEKDAY_WORD}'
@@ -59,6 +63,9 @@ def _parse_reminder_date(s: str, now: datetime | None = None) -> str | None:
                 t = _d(today.year + 1, mo, dy)
             return t.strftime("%Y-%m-%d")
         except ValueError:
+            if (mo, dy) == (2, 29):
+                # 今年的 2/29 不存在，或閏年的 2/29 已過、明年沒有
+                raise ReminderNoLeapDay(today.year if (today.month, today.day) <= (2, 29) else today.year + 1)
             return None
     return None
 
@@ -109,16 +116,16 @@ def _time_passed_today(time_text: str, now: datetime) -> bool:
 
 def _extract_reminder_ex(text: str) -> tuple | None:
     """同 _extract_reminder，另外多回傳一個旗標：True = 只給了時段、沒給日期。"""
-    # Pattern 1: 提醒我 明天 交報告 / 提醒我明天交報告
+    # Pattern 1: 提醒我 明天 交報告 / 提醒我明天交報告 / 提醒 我 明天 交報告（「我」是傳訊息的人）
     # re.DOTALL：提醒內容可以有多行，不加的話只會留下第一行
-    m = re.match(rf'^提醒我\s*({_DATE_WORD})\s*(.*)', text, re.DOTALL)
+    m = re.match(rf'^提醒\s*我\s*({_DATE_WORD})\s*(.*)', text, re.DOTALL)
     if m:
         return (None, m.group(1), m.group(2).strip(), False)
-    m = re.match(r'^提醒我\s*(\d{1,2}[/月]\d{1,2}日?)\s*(.*)', text, re.DOTALL)
+    m = re.match(r'^提醒\s*我\s*(\d{1,2}[/月]\d{1,2}日?)\s*(.*)', text, re.DOTALL)
     if m:
         return (None, m.group(1), m.group(2).strip(), False)
     # Pattern 1b: 提醒我 晚上九點半 做事 → 今天
-    m = re.match(rf'^提醒我\s*({_TIME_EXPR})\s*(.*)', text, re.DOTALL)
+    m = re.match(rf'^提醒\s*我\s*({_TIME_EXPR})\s*(.*)', text, re.DOTALL)
     if m:
         content = f"{m.group(1)} {m.group(2)}".strip()
         return (None, "今天", content, True)
@@ -135,6 +142,24 @@ def _extract_reminder_ex(text: str) -> tuple | None:
         content = f"{m.group(2)} {m.group(3)}".strip()
         return (m.group(1), "今天", content, True)
     return None
+
+
+def is_unspaced_reminder(text: str) -> bool:
+    """「提醒太后明天買菜」：提醒後面直接接群組成員（config.MEMBERS）再接日期或時段。
+    對象只認成員：「提醒大家明天…」「提醒一下明天…」「提醒媽媽明天回診」可能是聊天，不記。
+    「提醒我…」「提醒 xx…」本來就會進提醒，這裡回 False。"""
+    if not text.startswith("提醒") or re.match(r'^提醒(我|\s)', text):
+        return False
+    try:
+        from config import MEMBERS
+    except Exception:
+        return False
+    for name in MEMBERS:
+        if text.startswith("提醒" + name) and re.match(
+                rf'^\s*(?:{_DATE_WORD}|\d{{1,2}}[/月]\d{{1,2}}日?|{_TIME_EXPR})',
+                text[2 + len(name):]):
+            return True
+    return False
 
 
 def _extract_reminder(text: str) -> tuple | None:
@@ -161,6 +186,8 @@ def handle_add_todo(member: str, text: str) -> str:
         date_str = _parse_reminder_date(date_s, now)
     except ReminderDatePassed:
         return f"「{date_s}」已經過了，要不要改成下週或指定日期？\n{_DATE_HINT}"
+    except ReminderNoLeapDay as e:
+        return f"{e.args[0]}年沒有 2/29（不是閏年），這筆提醒沒有記下 🙏\n要不要改成 2/28 或 3/1？"
     if not date_str:
         return f"看不懂日期「{date_s}」\n{_DATE_HINT}"
 
