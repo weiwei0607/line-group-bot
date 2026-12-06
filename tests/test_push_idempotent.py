@@ -200,12 +200,38 @@ class ScrubTests(unittest.TestCase):
         self.assertNotIn("abcd1234", out)
 
     def test_leak_password_with_space_and_symbols(self):
+        # 沒引號：只遮到第一個空白（否則英文句子會被吃掉）；有引號：整段遮，含空白與 " 跳脫
         out = alerts.scrub_secrets(_PW_KEY + "=" + _FAKE_PW)
         self.assertNotIn("p@ss", out)
-        self.assertNotIn("w0rd", out)
         out = alerts.scrub_secrets('{"' + _PW_KEY + '": "' + _FAKE_PW + '", "user": "bob"}')
+        self.assertNotIn("p@ss", out)
         self.assertNotIn("w0rd", out)
         self.assertIn("bob", out)
+        out = alerts.scrub_secrets('{"' + _PW_KEY + '": "p@ss\\"w0rd tail9", "user": "bob"}')
+        self.assertNotIn("w0rd", out)
+        self.assertNotIn("tail9", out)
+        self.assertIn("bob", out)
+
+    def test_password_prose_stays_readable(self):
+        text = "Login failed. Wrong " + _PW_KEY + ": please reset it via the console, then redeploy"
+        self.assertIn("reset it via the console, then redeploy", alerts.scrub_secrets(text))
+
+    def test_leak_underscore_prefixed_names(self):
+        fake = "Hx7Qz9kLm"
+        for raw in ("DB_" + _PW_KEY.upper() + "=" + fake + " ok",
+                    "SMTP_" + _PW_KEY.upper() + ": " + fake + " ok",
+                    '{"user_' + _PW_KEY + '": "' + fake + '"}',
+                    "API_KEY=" + fake + " ok", "MY_API_KEY: " + fake, "CRON_SECRET=" + fake):
+            with self.subTest(raw=raw[:20]):
+                self.assertNotIn(fake, alerts.scrub_secrets(raw))
+
+    def test_key_split_across_three_lines_idempotent(self):
+        raw = "token=abc\nHx7Qz9kLm12\nQw3Er5Ty78\n下一行"
+        once = alerts.scrub_secrets(raw)
+        for piece in ("Hx7Qz9kLm12", "Qw3Er5Ty78"):
+            self.assertNotIn(piece, once)
+        self.assertIn("下一行", once)
+        self.assertEqual(alerts.scrub_secrets(once), once)
 
     def test_leak_google_oauth_client_secret(self):
         out = alerts.scrub_secrets("oauth failed GOCSPX-FakeFakeFake_0123456789abcd end")
@@ -298,6 +324,118 @@ class ScrubTests(unittest.TestCase):
             line_push._telegram_alert(f"⚠️ LINE reply 失敗 HTTP 400：appid={SECRET}")
         self.assertNotIn(SECRET, p.call_args.kwargs["json"]["text"])
         self.assertIn("LINE reply 失敗", p.call_args.kwargs["json"]["text"])
+
+
+# ─── 可讀性回歸：42 則寫實 alert 的輸出必須跟 130433a 的舊版一樣（舊版漏掉的除外）───
+_SHEET="1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCd"
+_PYLIB="/opt/render/project/python/Python-3.11.9/lib/python3.11"
+_SITE="/opt/render/project/src/.venv/lib/python3.11/site-packages"
+_TB_REQ=f'''Traceback (most recent call last):
+  File "{_SITE}/urllib3/connectionpool.py", line 536, in _make_request
+    response = conn.getresponse()
+  File "{_PYLIB}/http/client.py", line 1395, in getresponse
+    response.begin()
+  File "{_PYLIB}/ssl.py", line 1314, in recv_into
+    return self.read(nbytes, buffer)
+TimeoutError: The read operation timed out
+'''
+_TB_GS=f'''  File "/opt/render/project/src/scripts/goal_tracker.py", line 772, in get_today_chat_logs
+    rows = _sheets_get(token, "聊天記錄!A:C")
+  File "{_SITE}/gspread/http_client.py", line 128, in request
+    raise APIError(response)
+gspread.exceptions.APIError: APIError: [429]: Quota exceeded for quota metric 'Read requests' and limit 'Read requests per minute per user' of service 'sheets.googleapis.com' for consumer 'project_number:812345678901'.
+'''
+_TB_AUTH=f'''  File "{_SITE}/google/oauth2/_client.py", line 69, in _handle_error_response
+    raise exceptions.RefreshError(
+google.auth.exceptions.RefreshError: ('invalid_grant: Token has been expired or revoked.', {{'error': 'invalid_grant', 'error_description': 'Token has been expired or revoked.'}})
+'''
+_CORPUS = {
+ "scheduler first": "排程工作 goal_reminder 執行失敗（第 1/3 次，SheetsUnavailable）",
+ "scheduler giveup": "今天的 weekly_review 試了 3 次仍未送出，今天不再重試（最後一次 ReadTimeout）",
+ "mark fail": "排程工作 weekly_quiz：已送出，但今天的執行標記存不進 Sheets，重啟後可能重送",
+ "goal partial": "排程工作 goal_reminder：1/3 則 LINE 推播失敗，其餘已送出，今天不再重試",
+ "reply timeout": "⚠️ LINE reply 讀取逾時（結果不明，未重試、未用 push 補送）",
+ "reply 400": '⚠️ LINE reply 失敗 HTTP 400：{"message":"Invalid reply token"}',
+ "reply 400 detail": '⚠️ LINE reply 失敗 HTTP 400：{"message":"The request body has 1 error(s)","details":[{"message":"Length must be between 0 and 5000","property":"messages[0].text"}]}',
+ "push 429": "⚠️ LINE push quota 已用完（429）\nto=Ub3f9c2a1d4e5f60718...\n請至 LINE Console 確認本月用量",
+ "push 5xx": "⚠️ LINE API 伺服器錯誤（502）\nto=Cf1e2d3c4b5a69788776...",
+ "webhook fail": "webhook處理失敗：KeyError: 'displayName'\n"+_TB_REQ[-300:],
+ "webhook fail2": f"webhook處理失敗：SheetsError: HTTP 503 for https://sheets.googleapis.com/v4/spreadsheets/{_SHEET}/values/%E8%81%8A%E5%A4%A9%E8%A8%98%E9%8C%84%21A%3AC%3Aappend?valueInputOption=USER_ENTERED\n"+_TB_GS[-300:],
+ "morning fail": "早安提醒失敗：HTTPSConnectionPool(host='api.openweathermap.org', port=443): Read timed out. (read timeout=10)",
+ "sunday fail": f"週日推播失敗：403 Client Error: Forbidden for url: https://sheets.googleapis.com/v4/spreadsheets/{_SHEET}/values/%E8%81%8A%E5%A4%A9%E8%A8%98%E9%8C%84%21A%3AC",
+ "cycle fail": "週期結束檢查失敗：list index out of range",
+ "tts gtts": "TTS: used gTTS fallback for '明天早上八點要去台大醫院回診記得帶健保卡'",
+ "tts save": "TTS save: MPEG-1 Layer 3, 44100Hz, ffmpeg FAIL: [mp3 @ 0x55d5c8e0a2c0] Header missing\nError while decoding stream #0:0: Invalid data found when processing input",
+ "opentdb": "opentdb error: HTTPSConnectionPool(host='opentdb.com', port=443): Max retries exceeded with url: /api.php?amount=1&type=multiple&encode=url3986 (Caused by NewConnectionError('<urllib3.connection.HTTPSConnection object at 0x7f3a2c1d9e50>: Failed to establish a new connection: [Errno -3] Temporary failure in name resolution'))",
+ "media audio": "get_message_content (audio) failed for 512345678901234567",
+ "media image": "get_message_content (image) failed for 512345678901234568",
+ "async old": "async_push 失敗：'NoneType' object is not subscriptable",
+ "async new": "async_push 失敗：IndexError",
+ "daily logs": "get_today_chat_logs failed: SheetsUnavailable: HTTP 429\n"+_TB_GS[-500:],
+ "daily gemini none": "daily_summary: Gemini returned None for group summary",
+ "daily group": "Group summary failed: RefreshError: ('invalid_grant: Token has been expired or revoked.', {'error': 'invalid_grant'})\n"+_TB_AUTH[-500:],
+ "daily personal": "Personal summary for 媽媽 failed: ConnectionError: ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))\n"+_TB_REQ[-500:],
+ "compact": "對話記憶 compact 連續失敗 3 次（原文未丟失）：HTTP 400: {\"error\": {\"code\": 400, \"message\": \"Unable to parse range: 對話記憶!A1:B2\", \"status\": \"INVALID_ARGUMENT\"}}",
+ "mem append": "聊天原文寫入 Sheet 失敗，這段時間的訊息沒有被記錄：HTTP 403: {\"error\": {\"code\": 403, \"message\": \"The caller does not have permission\", \"status\": \"PERMISSION_DENIED\"}}",
+ "groq 400": 'Groq HTTP 400：{"error":{"message":"Please reduce the length of the messages or completion.","type":"invalid_request_error","param":"messages","code":"context_length_exceeded"}}',
+ "groq 429": "Groq HTTP 429：{\"error\":{\"message\":\"Rate limit reached for model `openai/gpt-oss-120b` in organization `org_01hw8fy8f7e0zah2m3m1p1jvbz` service tier `on_demand` on tokens per minute (TPM): Limit 8000, Used 7900, Requested 500. Please try again in 3.2s.\"}}",
+ "groq net": "Groq 連不上：ConnectTimeout",
+ "groq body": "Groq 回應格式異常：<html><head><title>502 Bad Gateway</title></head></html>",
+ "gemini net": "call_gemini 連不上：ReadTimeout",
+ "gemini 400": 'call_gemini HTTP 400：{\n  "error": {\n    "code": 400,\n    "message": "API key not valid. Please pass a valid API key.",\n    "status": "INVALID_ARGUMENT",\n    "details": [\n      {\n        "@type": "type.googleapis.com/google.rpc.ErrorInfo",\n        "reason": "API_KEY_INVALID"',
+ "gemini 429": 'call_gemini HTTP 429：{\n  "error": {\n    "code": 429,\n    "message": "You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://ai.google.dev/gemini-api/docs/rate-limits.",\n    "status": "RESOURCE_EXHAUSTED"',
+ "silence": "silence_check 失敗：KeyError('最後發言')",
+ "pwd prose": f"早安提醒失敗：Login failed. Wrong {_PW_KEY}: please reset it via the console, then redeploy\n下一行照常",
+ "pwd prose2": f"SMTPAuthenticationError: (535, b'5.7.8 Username and {_PW_KEY.title()} not accepted. Learn more at\\n5.7.8  https://support.google.com/mail/?p=BadCredentials d9443c01a7336-2a0b4c')",
+ "wrapped trace": "週日推播失敗：token=abc\n"+_TB_REQ,
+ "b64 image url": "async_push 失敗：Invalid image url https://i.ibb.co/Xk9Lm2Qp/removed-bg-20261206.png",
+ "ffmpeg path": "TTS save: ffmpeg FAIL: /opt/render/project/src/static/tts/Ab12Cd34Ef56Gh78Ij90KlMnOpQr.mp3: No such file",
+ "uuid": "cron tick failed for job 3f2a9c1e-7b4d-4e8a-9f0c-1d2e3f4a5b6c at 2026-12-06T21:00:00+08:00",
+ "line ids": "member join failed for Ub3f9c2a1d4e5f60718293a4b5c6d7e8f in Cf1e2d3c4b5a6978877665544332211aa",
+}
+
+# 舊版只遮一半、新版遮得更乾淨的項目：(舊版輸出, 新版預期輸出)
+_CORPUS_BETTER = {
+    "webhook fail2": None, "sunday fail": None,
+}
+
+
+def _load_prev_alerts():
+    import importlib.util
+    import subprocess
+    import tempfile
+    root = os.path.join(os.path.dirname(__file__), "..")
+    try:
+        code = subprocess.run(["git", "-C", root, "show", "130433a:scripts/shared/alerts.py"],
+                              capture_output=True, check=True, timeout=20).stdout
+    except Exception:
+        return None
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "alerts_prev.py")
+        with open(path, "wb") as f:
+            f.write(code)
+        spec = importlib.util.spec_from_file_location("alerts_prev", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    return mod
+
+
+class ScrubReadabilityCorpus(unittest.TestCase):
+    def test_corpus_matches_previous_version(self):
+        prev = _load_prev_alerts()
+        if prev is None:
+            self.skipTest("git 歷史不可用")
+        self.assertEqual(len(_CORPUS), 42)
+        for name, raw in _CORPUS.items():
+            with self.subTest(name=name):
+                new = alerts.scrub_secrets(raw)
+                self.assertEqual(alerts.scrub_secrets(new), new)
+                if name in _CORPUS_BETTER:
+                    # 舊版把 Sheets id 的尾巴留在 *** 後面，新版整段遮掉；其餘一字不差
+                    self.assertNotIn("***-_AbCd", new)
+                    self.assertEqual(new.replace("***", "", 1), prev.scrub_secrets(raw).replace("***-_AbCd", "", 1))
+                else:
+                    self.assertEqual(new, prev.scrub_secrets(raw))
 
 
 if __name__ == "__main__":

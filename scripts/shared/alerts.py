@@ -34,16 +34,17 @@ _SCRUB_RULES = [
      r"\1?" + _MASK),
     # Bearer / Basic 權杖
     (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9\-._~+/]+=*"), r"\1 " + _MASK),
-    # 密碼值可能含空白與符號：有引號吃到收引號（引號保留，才冪等），沒引號吃到行尾、遇中文即停。
-    # 用 (?a) 而非 Unicode 的 IGNORECASE，否則 s／k 會對應到 \u0080 以上的字元而被字元集排除
-    (re.compile(r"(?ai)(?<![A-Za-z0-9_])((?:password|passwd|pwd)['\"]?\s*[=:]\s*)"
-                r"(?:(\")[^\"\n]*\"|(')[^'\n]*'|[^\s'\"\u0080-\uffff][^\n'\"\u0080-\uffff]*)"),
+    # 密碼：有引號的值整段遮（可含空白、\" 跳脫）；沒引號只遮到第一個空白，不然會吃掉整句英文。
+    # 用 (?a) 而非 Unicode 的 IGNORECASE，否則 s／k 會對應到 \u0080 以上的字元而被字元集排除。
+    # 前面可接底線（DB_PASSWORD、user_password）
+    (re.compile(r"(?ai)(?<![A-Za-z0-9])((?:password|passwd|pwd)['\"]?\s*[=:]\s*)"
+                r"(?:(\")(?:[^\"\\\n]|\\.)*\"|(')(?:[^'\\\n]|\\.)*'|[^\s'\"\u0080-\uffff]+)"),
      lambda m: m.group(1) + (m.group(2) or m.group(3) or "") + _MASK + (m.group(2) or m.group(3) or "")),
     # key=xxx、'api_key': 'xxx'、"token":"xxx"
-    (re.compile(r"(?i)(?<![A-Za-z0-9_])(" + _KEY_NAMES + r"['\"]?\s*[=:]\s*['\"]?)" + _VAL),
+    (re.compile(r"(?i)(?<![A-Za-z0-9])(" + _KEY_NAMES + r"['\"]?\s*[=:]\s*['\"]?)" + _VAL),
      r"\1" + _MASK),
     # 緊接在 key／token／金鑰 等字後面的長字串
-    (re.compile(r"(?i)((?<![A-Za-z0-9_])(?:api\s?key|key|token|secret|password)|金鑰|密鑰|密碼|權杖)"
+    (re.compile(r"(?i)((?<![A-Za-z0-9])(?:api\s?key|key|token|secret|password)|金鑰|密鑰|密碼|權杖)"
                 r"(\W{1,3}?)[A-Za-z0-9_\-+/]{16,}=*"),
      r"\1\2" + _MASK),
     # 常見金鑰前綴（Google、Groq、OpenAI、GitHub、Slack、Google OAuth client secret／access token）
@@ -51,10 +52,13 @@ _SCRUB_RULES = [
                 r"gh[pousr]_[A-Za-z0-9]{20,}|xox[abprs]-[A-Za-z0-9\-]{10,})"), _MASK),
 ]
 
-# 金鑰被換行截成兩段：遮罩後緊接的下一行若是英數混雜的長字串，視為金鑰的後半（見 _mask_wrapped）
-_WRAPPED = re.compile(r"\*\*\*(\r?\n[ \t]*)([A-Za-z0-9_+/=\-]{8,})(?![A-Za-z0-9_+/=\-])")
-# %3A %2F %3F %3D %26 %40 %23：只還原 URL 結構字元（不整段 unquote，避免二次解碼破壞冪等）
+# 金鑰被換行截成兩段以上：遮罩行後面連續的「英數混雜長字串」行都是金鑰的後半（見 _mask_wrapped_lines）
+_WRAP_LINE = re.compile(r"[A-Za-z0-9_+/=\-]{8,}")
+# 只有含 %3F／%3D／%26 的 token（編碼過的 query）才還原 URL 結構字元；
+# 其他 %XX（%E5…、%21、%3A 單獨出現）維持原樣，alert 才讀得懂。單趟還原，不二次解碼，冪等
+_PCT_QUERY = re.compile(r"%(?:3[FfDd]|26)")
 _PCT_STRUCT = re.compile(r"%(?:3[AaFfDd]|2[Ff6]|40|23)")
+_NONSPACE = re.compile(r"\S+")
 
 # 32 字以上、英數混雜的連續字串多半是金鑰；LINE 的 U/C/R + 32 hex ID 保留
 _LONG_RUN = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z0-9_]{32,}(?![A-Za-z0-9_])")
@@ -73,22 +77,57 @@ def _mask_long_run(m) -> str:
     return s
 
 
+def _is_token_like(s: str) -> bool:
+    """大小寫、數字都有，且數字不能太少（路徑裡的 v1、python3 不算）。"""
+    if not s.isascii():
+        return False
+    digits = sum(c.isdigit() for c in s)
+    return (digits * 16 >= len(s) and digits > 0
+            and any(c.isupper() for c in s) and any(c.islower() for c in s))
+
+
 def _mask_long_b64(m) -> str:
     s = m.group(0)
     if _LINE_ID.fullmatch(s):
         return s
-    if (any(c.isdigit() for c in s) and any(c.isupper() for c in s)
-            and any(c.islower() for c in s) and s.isascii()):
+    # 以 / 開頭，或前面緊接 . （例如 ".com/v4/..."）的多半是路徑或網址：每段各自判斷，
+    # 路徑、主機名維持可讀，只有段內真的像權杖才遮
+    start = m.start()
+    if s[0] == "/" or (start > 0 and m.string[start - 1] == "."):
+        parts = []
+        for seg in s.split("/"):
+            if len(seg) >= 32 and not _LINE_ID.fullmatch(seg) and _is_token_like(seg):
+                parts.append(_MASK)
+            else:
+                parts.append(_LONG_RUN.sub(_mask_long_run, seg))
+        return "/".join(parts)
+    if _is_token_like(s):
         return _MASK
     # 不像 base64 權杖：退回原本只看英數底線的規則，行為不變
     return _LONG_RUN.sub(_mask_long_run, s)
 
 
-def _mask_wrapped(m) -> str:
-    part = m.group(2)
-    if any(c.isdigit() for c in part) and any(c.isalpha() for c in part):
-        return _MASK + m.group(1) + _MASK
-    return m.group(0)
+def _mask_wrapped_lines(text: str) -> str:
+    """key 被換行截斷時，遮罩行後面連續的英數混雜行也遮掉。單趟、線性，所以冪等。"""
+    if "***" not in text or "\n" not in text:
+        return text
+    lines = text.split("\n")
+    for i in range(1, len(lines)):
+        if not lines[i - 1].rstrip("\r").endswith(_MASK):
+            continue
+        cont = lines[i].strip(" \t\r")
+        if (_WRAP_LINE.fullmatch(cont) and any(c.isdigit() for c in cont)
+                and any(c.isalpha() for c in cont)):
+            lead = lines[i][: len(lines[i]) - len(lines[i].lstrip(" \t"))]
+            lines[i] = lead + _MASK + ("\r" if lines[i].endswith("\r") else "")
+    return "\n".join(lines)
+
+
+def _decode_query_token(m) -> str:
+    tok = m.group(0)
+    if _PCT_QUERY.search(tok):
+        return _PCT_STRUCT.sub(lambda x: chr(int(x.group(0)[1:], 16)), tok)
+    return tok
 
 
 def scrub_secrets(msg, max_len: int = SCRUB_MAX_LEN) -> str:
@@ -98,11 +137,13 @@ def scrub_secrets(msg, max_len: int = SCRUB_MAX_LEN) -> str:
             msg = msg.decode("utf-8", "replace")
         text = msg if isinstance(msg, str) else str(msg)
         text = text[: max_len * 4]  # 先粗切，避免超長字串讓 regex 跑太久
-        text = _PCT_STRUCT.sub(lambda m: chr(int(m.group(0)[1:], 16)), text)
+        if "%" in text:
+            text = _NONSPACE.sub(_decode_query_token, text)
         for pattern, repl in _SCRUB_RULES:
             text = pattern.sub(repl, text)
-        text = _WRAPPED.sub(_mask_wrapped, text)
         text = _LONG_B64.sub(_mask_long_b64, text)
+        # 放在最後：長字串規則也會產生 ***，續行要看到最終的遮罩結果才冪等
+        text = _mask_wrapped_lines(text)
         if len(text) > max_len:
             text = text[:max_len] + "…（已截斷）"
         return text
