@@ -1064,14 +1064,25 @@ def _extract_city(text: str) -> str | None:
     wx = _PLACE_WX_RE.search(rest)
     found = [(rest.find(c), c) for c in _TW_LITERAL_PLACES
              if c in rest and (not wx or rest.find(c) < wx.start())]
+    # 後來補的縣市（彰化、雲林、臺X）：只在句子裡只點名一個地方時才用，
+    # 兩個地方以上照舊（舊表有就用舊表，沒有就照原本的路走）。
+    extra = [(m.start(), _TW_EXTRA_PLACES[m.group(1)]) for m in _TW_EXTRA_RE.finditer(rest)
+             if not wx or m.start() < wx.start()]
+    if extra and len({p for _, p in found + extra}) == 1:
+        return min(found + extra)[1]
     if found:
         return min(found)[1]
     return _free_text_place(rest)
 
 
 # 不在 TW_CITIES 的台灣地名，照字面查（跟「墾丁天氣」走同一條 geocoding 路）。
-# 只收既有測試已經用「XX天氣」驗過照字面查的；彰化另有既有測試要它維持台北，沒加。
 _TW_LITERAL_PLACES = ("墾丁", "屏東", "澎湖", "金門", "苗栗", "南投")
+# 彰化、雲林跟上面一樣照字面查（「明天彰化天氣」本來就這樣查）；臺X 換成 TW_CITIES 的寫法。
+# 連江沒收：福建也有連江縣，geocoder 查不準。
+# 「平臺中」「舞臺東西」的臺是前一個詞的字，不算地名。
+_TW_EXTRA_PLACES = {"彰化": "彰化", "雲林": "雲林",
+                    "臺北": "台北", "臺中": "台中", "臺南": "台南", "臺東": "台東"}
+_TW_EXTRA_RE = re.compile(r"(?<![平舞後講櫃陽月吧電戲])(" + "|".join(_TW_EXTRA_PLACES) + ")")
 _PLACE_WX_RE = re.compile(r"天氣|雨|傘|氣溫|溫度|冷|熱|晴|陰|風|雪")
 
 

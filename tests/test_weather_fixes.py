@@ -252,7 +252,7 @@ class TestFreeTextPlace(WeatherCase):
     def test_no_place_guess_without_the_word_weather(self):
         # 沒有「天氣」的句子不猜地名：「明天上班要帶傘嗎」不能去查「上班」
         for t in ["明天放假嗎", "明天上班要帶傘嗎", "記得帶傘", "我忘記帶傘了",
-                  "等一下會下雨嗎", "冷氣溫度調低一點", "彰化明天會下雨嗎"]:
+                  "等一下會下雨嗎", "冷氣溫度調低一點", "板橋明天會下雨嗎"]:
             self.assertIsNone(weather._extract_city(t), t)
 
     def test_no_date_looks_up_the_place_itself(self):
@@ -294,7 +294,7 @@ class TestFreeTextPlace(WeatherCase):
         self.assertEqual(weather.get_weather_v2("屏東天氣"), "❌ 找不到「屏東」的天氣資料")
 
     def test_default_place_is_named(self):
-        for text in ["明天天氣", "星期五天氣", "明天會下雨嗎", "明天早上天氣", "彰化明天會下雨嗎"]:
+        for text in ["明天天氣", "星期五天氣", "明天會下雨嗎", "明天早上天氣", "板橋明天會下雨嗎"]:
             net = self.net()
             out = weather.get_weather_v2(text)
             self.assertIn("台北", out, text)
