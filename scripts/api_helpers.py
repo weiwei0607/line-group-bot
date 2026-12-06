@@ -1279,7 +1279,24 @@ def _answer_other_date(text: str, now):
     if m:
         month, day = int(m.group(2)), int(m.group(3))
         dates = _yearly_dates(m.group(1), today, lambda year: date(year, month, day))
-        return _yearly(f"{month}/{day}", dates, m.group(1)) if dates else None
+        if dates:
+            return _yearly(f"{month}/{day}", dates, m.group(1))
+        # 不存在的日子不能丟給 LLM（它會自己編一個星期）；2/29 要說明不是閏年並給下一次
+        if (month, day) == (2, 29):
+            yw = (m.group(1) or "").strip()
+            asked = today.year + _YEAR_WORDS[yw] if yw in _YEAR_WORDS else int(yw[:4]) if yw else today.year
+            year = today.year
+            while True:
+                try:
+                    nxt = date(year, 2, 29)
+                except ValueError:
+                    year += 1
+                    continue
+                if nxt >= today:
+                    break
+                year += 1
+            return f"{asked}年沒有 2/29（不是閏年），下一個 2/29 是 {_fmt_day(nxt)} 📅{today_note}"
+        return f"{month}/{day} 這天不存在喔 📅{today_note}"
 
     m = _RE_MONTH_END_Q.search(text)
     if m:

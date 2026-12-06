@@ -233,12 +233,55 @@ def callback():
 
     # Return 200 immediately, process in background
     threading.Thread(target=_dispatch_callback, args=(body, signature, skip_idx), daemon=True).start()
+    _tick("webhook")
     return "OK"
+
+
+def _tick(source: str) -> None:
+    """順手推一下排程（scheduler_core 自己會節流、丟背景執行緒）。
+
+    import 放在函式裡：scheduler_core 不存在或壞掉時，webhook 照樣要能 import、照樣回 200。
+    log 只記例外類別名，訊息內容可能帶到憑證或使用者資料。
+    """
+    try:
+        import scheduler_core
+        scheduler_core.maybe_tick_async(source)
+    except Exception as exc:
+        logger.warning("schedule tick (%s) failed: %s", source, type(exc).__name__)
+
 
 @app.route("/ping", methods=["GET", "HEAD"])
 def ping():
-    """保活專用：只回 ok，不碰網路、不碰 SQLite。/health 留給人手動檢查。"""
+    """保活專用：只回 ok，不碰網路、不碰 SQLite。/health 留給人手動檢查。
+
+    順便觸發排程 tick（非阻塞、不需密鑰），任何 uptime 監測打這裡就能帶動排程。
+    """
+    _tick("ping")
     return "ok", 200
+
+
+@app.route("/cron/tick", methods=["GET", "POST"])
+def cron_tick():
+    """跑所有到期的排程工作，回傳每個工作的狀態（JSON）。
+
+    要帶 CRON_SECRET：`Authorization: Bearer <secret>` 或 `?key=<secret>`。
+    沒設或對不上一律 404（跟除錯端點一樣，不透露端點存在）。
+    有工作失敗仍回 200，哪個失敗看 body。
+    """
+    expected = os.environ.get("CRON_SECRET", "")
+    if not expected:
+        abort(404)
+    auth = request.headers.get("Authorization", "")
+    bearer = auth[len("Bearer "):].strip() if auth.startswith("Bearer ") else ""
+    if not (_secret_eq(bearer, expected) or _secret_eq(request.args.get("key", ""), expected)):
+        abort(404)
+    try:
+        import scheduler_core
+        result = scheduler_core.run_due(source="http")
+    except Exception as exc:
+        logger.error("cron_tick failed: %s", type(exc).__name__)
+        return {"error": "tick_failed"}, 500
+    return dict(result), 200
 
 
 @app.route("/")
@@ -488,16 +531,18 @@ def _is_scheduler_primary() -> bool:
 
 
 def _start_scheduler():
-    """行程內排程，預設關閉。
+    """行程內排程（APScheduler），預設關閉。
 
-    這些工作先前全部是死的：每個都寫 `from state import cron_is_done`，
-    但 state.py 根本沒有這些函式，一觸發就 ImportError（而且 import 在 try
-    之外，連 Telegram 警報都發不出來），所以只是靜靜什麼都沒做。
+    排程現在怎麼跑：五個定時工作（goal_reminder、silence_check、weekly_review、
+    weekly_quiz、weekly_homework）的時窗、「台北日一天一次」的標記、重試和告警
+    都在 scheduler_core。它不靠準時的 cron，而是靠「tick」：每個 LINE webhook、
+    /ping、帶 CRON_SECRET 的 /cron/tick、GitHub Actions 偶爾跑到的那次，
+    以及這裡（若開啟）每 5 分鐘一次的 interval job。哪個來源先在時窗內敲到就跑，
+    同一天其他來源再敲只會得到 "already"，不會重複推播。
 
-    實際在跑的是 GitHub Actions 的各個 workflow。早安推播目前沒有任何排程在送：
-    /daily_push 端點存在，但沒有 workflow 呼叫它。
-    因此這裡就算修好也不能直接打開，兩邊都跑會讓群組收到重複訊息。
-    要啟用得先確認對應的 workflow 已停用，再設 ENABLE_INPROCESS_SCHEDULER=1。
+    ENABLE_INPROCESS_SCHEDULER=1 時，除了那個 interval job，還保留原本另外三個
+    工作（早安推播、週日積分／回顧、十日週期結束），它們不經過 scheduler_core，
+    要開之前仍得先確認沒有其他地方在送同樣的訊息。
     """
     if os.environ.get("ENABLE_INPROCESS_SCHEDULER", "") != "1":
         logging.info("In-process scheduler disabled (GitHub Actions handles cron)")
@@ -565,38 +610,16 @@ def _start_scheduler():
 
         scheduler.add_job(_check_cycle_end, CronTrigger(hour=22, minute=0, timezone=tz), misfire_grace_time=3600, max_instances=1, coalesce=True)
 
-        def _silence_check():
-            from tts_store import cron_try_mark_done
-            if not cron_try_mark_done("silence_check"):
-                return
+        # 沉默偵測、十日目標提醒（以及另外三個週期工作）改由 scheduler_core 統一處理；
+        # 這裡只負責每 5 分鐘敲一次，原本各自的 CronTrigger 會跟其他 tick 來源重複推播。
+        def _tick_run_due():
             try:
-                last = get_last_activity()
-                if not last:
-                    return
-                from datetime import timedelta
-                if datetime.now(TW_TZ) - last > timedelta(days=3):
-                    msg = call_gemini(
-                        "朋友群已經沉寂超過3天了，幫我寫一則輕鬆有趣的話來炒熱氣氛，"
-                        "可以問問題或發起話題，繁體中文，不超過60字"
-                    ) or "欸你們還活著嗎 👀 說點什麼吧！"
-                    push_to_group(msg)
-            except Exception as e:
-                send_telegram_alert(f"沉默偵測失敗：{e}")
+                import scheduler_core
+                scheduler_core.run_due(source="apscheduler")
+            except Exception as exc:
+                logger.warning("apscheduler tick failed: %s", type(exc).__name__)
 
-        scheduler.add_job(_silence_check, CronTrigger(hour=12, minute=0, timezone=tz), misfire_grace_time=3600, max_instances=1, coalesce=True)
-
-        def _goal_reminder():
-            from tts_store import cron_try_mark_done
-            if not cron_try_mark_done("goal_reminder"):
-                return
-            try:
-                from goal_reminder import main as goal_reminder_main
-                goal_reminder_main()
-            except (Exception, SystemExit) as e:
-                # goal_reminder 失敗時用 sys.exit(1) 結束；SystemExit 不是 Exception 的子類
-                send_telegram_alert(f"十日目標提醒失敗：{type(e).__name__} {e}")
-
-        scheduler.add_job(_goal_reminder, CronTrigger(hour=21, minute=0, timezone=tz), misfire_grace_time=3600, max_instances=1, coalesce=True)
+        scheduler.add_job(_tick_run_due, "interval", minutes=5, max_instances=1, coalesce=True)
 
         scheduler.start()
         logging.info("Scheduler started, all jobs scheduled")

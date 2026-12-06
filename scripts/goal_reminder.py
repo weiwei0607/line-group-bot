@@ -161,10 +161,11 @@ def build_day1_reminder(cycle_id, total):
     return "\n".join(lines), mentions
 
 
-def build_todo_messages():
+def build_todo_messages(now=None):
     """待辦提醒 + 公審的訊息文字（只組字串，不推播）"""
     messages = []
-    now = datetime.now(TW_TZ)
+    if now is None:
+        now = _now()
     today = now.strftime("%Y-%m-%d")
     tomorrow = (now + timedelta(days=1)).strftime("%Y-%m-%d")
 
@@ -201,7 +202,7 @@ def check_todos():
     return [send_line_message(text) for text in build_todo_messages()]
 
 
-def build_run_messages(cycle_id, day, total):
+def build_run_messages(cycle_id, day, total, now=None):
     """把這次執行要推的訊息全部組好（只讀取、不推播）。
     回傳 (messages, sent)：messages 是依推播順序排好的 [(text, mentions 或 None)]。
     任何一次 Sheets 讀取失敗都會丟 SheetsUnavailable，這樣不會發生「推到一半才發現讀不到」。
@@ -249,37 +250,55 @@ def build_run_messages(cycle_id, day, total):
         sent.append("cycle summary + next cycle")
 
     # 待辦提醒 + 公審
-    messages.extend((text, None) for text in build_todo_messages())
+    messages.extend((text, None) for text in build_todo_messages(now))
     sent.append("todo check")
 
     return messages, sent
 
 
-def main():
-    now = _now()
+class GoalReminderError(Exception):
+    """run() 失敗（Sheets 讀不到、LINE 拒收）；訊息就是 CLI 要印的那一行"""
+
+
+def _taipei(now):
+    if now is None:
+        return _now()
+    if now.tzinfo is None:
+        return now.replace(tzinfo=TW_TZ)
+    return now.astimezone(TW_TZ)
+
+
+def _read_marker(key, today):
+    """讀今天的執行標記。get_setting 讀取失敗會回 None（看起來像「還沒跑」，接著就會重複推播），
+    所以不是今天時先用 sheets_preflight 確認讀得到、再讀一次；讀不到就丟 SheetsUnavailable。"""
+    value = goal_tracker.get_setting(key)
+    if value == today:
+        return value
+    goal_tracker.sheets_preflight()
+    return goal_tracker.get_setting(key)
+
+
+def run(now=None) -> str:
+    """推一次今天的目標提醒。回傳 "sent" / "already" / "skipped"；失敗丟 GoalReminderError。"""
+    now = _taipei(now)
     today = now.strftime("%Y-%m-%d")
     hour = now.hour
 
     # 時間保護：只在早上 6:00~11:00 或晚上 19:00~23:00 發送，避免凌晨擾民
     if not (6 <= hour <= 11 or 19 <= hour <= 23):
         print(f"Current hour {hour} is outside allowed window (6-11 or 19-23), skipping.")
-        return
-
-    from goal_tracker import get_setting, set_setting
-    if get_setting("goal_reminder_last_run") == today:
-        print(f"goal_reminder already ran on {today}, skipping.")
-        return
-
-    cycle_id, day, total = get_cycle_info()
+        return "skipped"
 
     # 讀取失敗時非 strict 的讀取會回空 dict，看起來就像「大家都沒設目標／沒打卡」。
     # 所以先確認讀得到，並把所有訊息組好之後才開始推；任何一次讀取失敗就整包不發、不寫 last_run
     try:
-        goal_tracker.sheets_preflight()
-        messages, sent = build_run_messages(cycle_id, day, total)
+        if _read_marker("goal_reminder_last_run", today) == today:
+            print(f"goal_reminder already ran on {today}, skipping.")
+            return "already"
+        cycle_id, day, total = get_cycle_info(now)
+        messages, sent = build_run_messages(cycle_id, day, total, now=now)
     except goal_tracker.SheetsUnavailable as exc:
-        print(f"Sheets unavailable, nothing sent: {exc}")
-        sys.exit(1)
+        raise GoalReminderError(f"Sheets unavailable, nothing sent: {exc}") from exc
 
     results = []  # 每則推播的回傳值；只有明確回 False 才算失敗
     for text, mentions in messages:
@@ -291,12 +310,21 @@ def main():
     failed = sum(1 for r in results if r is False)
     if failed:
         # 不寫 last_run，修好後同一天還能重跑
-        print(f"Day {day}/{total}: {failed}/{len(results)} LINE push(es) failed (attempted {sent})")
-        sys.exit(1)
+        raise GoalReminderError(
+            f"Day {day}/{total}: {failed}/{len(results)} LINE push(es) failed (attempted {sent})")
 
     print(f"Day {day}/{total}: sent {sent}")
 
-    set_setting("goal_reminder_last_run", today)
+    goal_tracker.set_setting("goal_reminder_last_run", today)
+    return "sent"
+
+
+def main():
+    try:
+        run()
+    except GoalReminderError as exc:
+        print(exc)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

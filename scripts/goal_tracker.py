@@ -100,6 +100,64 @@ def _now():
     return datetime.now(TW_TZ)
 
 
+# ─── 試算表日期解析 ───────────────────────────────────────
+# 寫入用 USER_ENTERED，「2026-12-06 21:03」會變成真的日期儲存格，
+# 讀回來是顯示格式（2026/12/6、12/6/2026 21:03:11、下午 9:03:11、序號…），不一定是寫進去的字串。
+_SHEETS_EPOCH = datetime(1899, 12, 30)
+_DATE_RE = re.compile(
+    r"^\s*(?:(?P<y1>\d{4})[-/.](?P<m1>\d{1,2})[-/.](?P<d1>\d{1,2})"
+    r"|(?P<m2>\d{1,2})/(?P<d2>\d{1,2})/(?P<y2>\d{4}))"
+    r"(?:[ T]+(?P<ap1>上午|下午|AM|PM|am|pm)?\s*(?P<H>\d{1,2}):(?P<M>\d{2})(?::(?P<S>\d{2})(?:\.\d+)?)?"
+    r"\s*(?P<ap2>上午|下午|AM|PM|am|pm)?)?\s*$"
+)
+
+
+def parse_sheet_datetime(value, allow_serial: bool = True):
+    """把試算表讀回來的日期／時間轉成台北時區 aware datetime；認不得回 None。
+    支援 Y-M-D、Y/M/D、M/D/Y（可帶時間、上午/下午、AM/PM）與 Sheets 序號。"""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        num = float(value)
+    else:
+        s = str(value).strip()
+        m = _DATE_RE.match(s)
+        if m:
+            try:
+                y = int(m["y1"] or m["y2"]); mo = int(m["m1"] or m["m2"]); d = int(m["d1"] or m["d2"])
+                h = int(m["H"] or 0); mi = int(m["M"] or 0); sec = int(m["S"] or 0)
+                ap = (m["ap1"] or m["ap2"] or "").upper()
+                if ap in ("下午", "PM") and h < 12:
+                    h += 12
+                elif ap in ("上午", "AM") and h == 12:
+                    h = 0
+                return datetime(y, mo, d, h, mi, sec, tzinfo=TW_TZ)
+            except ValueError:
+                return None
+        try:
+            num = float(s)
+        except ValueError:
+            return None
+    # 序號：只接受合理範圍（約 1982～2118 年），避免把一般數字當日期
+    if not allow_serial or not (30000 <= num < 80000):
+        return None
+    naive = _SHEETS_EPOCH + timedelta(seconds=round(num * 86400))
+    return naive.replace(tzinfo=TW_TZ)
+
+
+def _cell_date(value) -> str | None:
+    """儲存格 → 'YYYY-MM-DD'（台北）；認不得回 None。"""
+    dt = parse_sheet_datetime(value)
+    return dt.strftime("%Y-%m-%d") if dt else None
+
+
+def _same_day(cell, date_str: str) -> bool:
+    """儲存格是否與 'YYYY-MM-DD'（週期 ID、日期鍵）同一天；認不得時退回字串相等。"""
+    if cell == date_str:
+        return True
+    return _cell_date(cell) == date_str
+
+
 # ─── Retry helper ─────────────────────────────────────────
 
 from shared.retry import retry_http
@@ -182,6 +240,9 @@ def get_cycle_info(date=None):
     """Returns (cycle_id, day_in_cycle, total_days)"""
     if date is None:
         date = _now()
+    elif isinstance(date, datetime) and date.tzinfo is not None:
+        # 傳進 UTC 時間時要先換成台北，否則台北 00:00～08:00 會算成前一天
+        date = date.astimezone(TW_TZ)
     d, y, m = date.day, date.year, date.month
     last_day = calendar.monthrange(y, m)[1]
 
@@ -375,7 +436,7 @@ def set_goals(member, goals: list, cycle_id: str | None = None) -> bool:
         # 讀取失敗時 _sheets_get 會丟例外，直接中止，不會多 append 一列重複資料
         rows = _sheets_get(token, "目標!A:D")
         matches = [i for i, row in enumerate(rows[1:], 2)
-                   if len(row) >= 2 and row[0] == cycle_id and row[1] == member]
+                   if len(row) >= 2 and _same_day(row[0], cycle_id) and row[1] == member]
         if matches:
             # get_goals 取同週期同成員的最後一列，這裡以同一列為準
             last = matches[-1]
@@ -416,7 +477,7 @@ def get_goals(cycle_id=None, strict: bool = False) -> dict:
         rows = _sheets_get(token, "目標!A:C")
         result = {}
         for row in rows[1:]:
-            if len(row) >= 3 and row[0] == cycle_id:
+            if len(row) >= 3 and _same_day(row[0], cycle_id):
                 goals = [g.strip() for g in _split_goals(row[2], "/") if g.strip()]
                 result[row[1]] = goals
         _goals_cache[cycle_id] = (time.time(), result)
@@ -458,7 +519,7 @@ def get_checkin_stats(cycle_id=None, strict: bool = False) -> dict:
         rows = _sheets_get(token, "打卡!A:E")
         result = {}
         for row in rows[1:]:
-            if len(row) >= 5 and row[1] == cycle_id:
+            if len(row) >= 5 and _same_day(row[1], cycle_id):
                 member, day = row[3], int(row[2])
                 if member not in result:
                     result[member] = []
@@ -482,7 +543,7 @@ def get_checkin_log(cycle_id=None, strict: bool = False) -> dict:
         rows = _sheets_get(token, "打卡!A:E")
         result = {}
         for row in rows[1:]:
-            if len(row) >= 5 and row[1] == cycle_id:
+            if len(row) >= 5 and _same_day(row[1], cycle_id):
                 member, day, content = row[3], int(row[2]), row[4]
                 result.setdefault(member, {}).setdefault(day, []).append(content)
         return result
@@ -505,7 +566,7 @@ def get_today_checkins(cycle_id=None, strict: bool = False) -> dict:
         rows = _sheets_get(token, "打卡!A:E")
         result = {}
         for row in rows[1:]:
-            if len(row) >= 5 and row[1] == cycle_id and int(row[2]) == day:
+            if len(row) >= 5 and _same_day(row[1], cycle_id) and int(row[2]) == day:
                 result[row[3]] = row[4]
         return result
     except Exception as exc:
@@ -671,7 +732,7 @@ def get_today_chat_logs(strict: bool = False) -> list:
         today = _now().strftime("%Y-%m-%d")
         result = []
         for row in rows[1:]:
-            if len(row) >= 3 and row[0].startswith(today):
+            if len(row) >= 3 and _same_day(row[0], today):
                 result.append((row[1], row[2]))
         return result[-200:]  # cap at 200 messages
     except Exception as exc:
@@ -687,7 +748,7 @@ def add_memory(date_str, content) -> bool:
         token = _get_token()
         rows = _sheets_get(token, "記憶!A:B")
         for i, row in enumerate(rows[1:], 2):
-            if len(row) >= 1 and row[0] == date_str:
+            if len(row) >= 1 and _same_day(row[0], date_str):
                 _sheets_update(token, f"記憶!B{i}", [[safe_cell(content)]])
                 return True
         _sheets_append(token, "記憶!A:B", [[date_str, safe_cell(content)]])
@@ -720,7 +781,7 @@ def add_personal_memory(member, content) -> bool:
         date_str = _now().strftime("%Y-%m-%d")
         rows = _sheets_get(token, "個人記憶!A:C")
         for i, row in enumerate(rows[1:], 2):
-            if len(row) >= 2 and row[0] == date_str and row[1] == member:
+            if len(row) >= 2 and _same_day(row[0], date_str) and row[1] == member:
                 _sheets_update(token, f"個人記憶!C{i}", [[safe_cell(content)]])
                 return True
         _sheets_append(token, "個人記憶!A:C", [[date_str, safe_cell(member), safe_cell(content)]])
@@ -769,7 +830,8 @@ def get_todos(member: str | None = None, status: str | None = "待辦") -> list[
                 continue
             todo = {
                 "row": i,
-                "date": row[1] if len(row) > 1 else "",
+                # 到期日讀回來可能是顯示格式，轉回寫入時的 YYYY-MM-DD
+                "date": (_cell_date(row[1]) or row[1]) if len(row) > 1 else "",
                 "member": row[2] if len(row) > 2 else "",
                 "content": row[3] if len(row) > 3 else "",
                 "status": row[4] if len(row) > 4 else "待辦",
@@ -836,18 +898,34 @@ def get_next_cycle_start() -> str:
 
 # ─── Last activity (silence detection) ───────────────────
 
-def get_setting(key: str, default=None):
-    """Read a key from the 設定 tab."""
+def _normalize_setting(value):
+    """日期型設定（*_last_run、last_activity…）讀回來可能是顯示格式，轉回寫入時的格式；
+    其他值原樣回傳。不接受序號，免得把數字設定當成日期。"""
+    if not isinstance(value, str):
+        return value
+    dt = parse_sheet_datetime(value, allow_serial=False)
+    if dt is None:
+        return value
+    if ":" in value:
+        return dt.strftime("%Y-%m-%d %H:%M:%S")
+    return dt.strftime("%Y-%m-%d")
+
+
+def get_setting(key: str, default=None, strict: bool = False):
+    """Read a key from the 設定 tab.
+    strict=True：讀取失敗丟 SheetsUnavailable（每日一次的標記要分得出「沒跑過」和「讀不到」）。"""
     if not GOAL_SHEET_ID:
+        if strict:
+            raise SheetsUnavailable("GOAL_SHEET_ID 未設定")
         return default
     try:
         token = _get_token()
         rows = _sheets_get(token, "設定!A:B")
         for row in rows:
             if len(row) >= 2 and row[0] == key:
-                return row[1]
-    except Exception:
-        pass
+                return _normalize_setting(row[1])
+    except Exception as exc:
+        _read_failed("get_setting", exc, strict)
     return default
 
 
@@ -883,7 +961,7 @@ def get_last_activity():
         rows = _sheets_get(token, "設定!A:B")
         for row in rows:
             if len(row) >= 2 and row[0] == "last_activity":
-                return datetime.strptime(row[1], "%Y-%m-%d %H:%M:%S").replace(tzinfo=TW_TZ)
+                return parse_sheet_datetime(row[1])
         return None
     except Exception:
         return None
@@ -891,11 +969,16 @@ def get_last_activity():
 
 # ─── Quiz scores ──────────────────────────────────────────
 
-def _week_start() -> str:
-    """Returns Monday's date string of the current week."""
-    now = _now()
+def _week_start_at(now) -> str:
+    """Monday (Taipei) of the week containing `now`, as YYYY-MM-DD."""
+    now = now.astimezone(TW_TZ) if now.tzinfo else now
     monday = now - timedelta(days=now.weekday())
     return monday.strftime("%Y-%m-%d")
+
+
+def _week_start() -> str:
+    """Returns Monday's date string of the current week."""
+    return _week_start_at(_now())
 
 
 def add_quiz_score(nickname: str) -> int:
@@ -907,7 +990,7 @@ def add_quiz_score(nickname: str) -> int:
         week = _week_start()
         rows = _sheets_get(token, "積分!A:C")
         for i, row in enumerate(rows[1:], 2):
-            if len(row) >= 2 and row[0] == week and row[1] == nickname:
+            if len(row) >= 2 and _same_day(row[0], week) and row[1] == nickname:
                 new_score = int(row[2]) + 1 if len(row) >= 3 else 1
                 _sheets_update(token, f"積分!C{i}", [[new_score]])
                 return new_score
@@ -928,7 +1011,7 @@ def get_quiz_scores(week: str = None) -> dict:
         return {
             row[1]: int(row[2])
             for row in rows[1:]
-            if len(row) >= 3 and row[0] == week
+            if len(row) >= 3 and _same_day(row[0], week)
         }
     except Exception:
         return {}
@@ -943,12 +1026,18 @@ def get_week_chat_logs() -> list:
     try:
         token = _get_token()
         rows = _sheets_get(token, "聊天記錄!A:C")
-        cutoff = (_now() - timedelta(days=7)).strftime("%Y-%m-%d")
-        result = [
-            (row[1], row[2])
-            for row in rows[1:]
-            if len(row) >= 3 and row[0] >= cutoff
-        ]
+        # 最近 7 個台北日（含今天）；週日跑週回顧時正好是週一到週日，與積分週一致。
+        # 原本用 now-7 天且比字串，會多算到第 8 天，顯示格式不同時（2026/12/6）還會把舊資料全收進來
+        now = _now()
+        today = now.strftime("%Y-%m-%d")
+        cutoff = (now - timedelta(days=6)).strftime("%Y-%m-%d")
+        result = []
+        for row in rows[1:]:
+            if len(row) < 3:
+                continue
+            day = _cell_date(row[0])
+            if day is not None and cutoff <= day <= today:
+                result.append((row[1], row[2]))
         return result[-300:]
     except Exception:
         return []
@@ -987,6 +1076,16 @@ def set_birthday_by_nickname(nickname: str, birthday: str) -> bool:
         return False
 
 
+def _birthday_mmdd(cell) -> str:
+    """生日欄寫入 'MM-DD'，USER_ENTERED 可能把它變成今年的日期（2026/12/6、12/6）；統一成 'MM-DD'。"""
+    s = str(cell).strip()
+    dt = parse_sheet_datetime(s, allow_serial=False)
+    if dt:
+        return dt.strftime("%m-%d")
+    m = re.match(r"^(\d{1,2})[-/](\d{1,2})$", s)
+    return f"{int(m[1]):02d}-{int(m[2]):02d}" if m else s
+
+
 def get_today_birthdays() -> list[str]:
     """Returns list of nicknames whose birthday is today (MM-DD)."""
     if not GOAL_SHEET_ID:
@@ -997,7 +1096,7 @@ def get_today_birthdays() -> list[str]:
         return [
             row[1]
             for row in rows[1:]
-            if len(row) >= 4 and row[3] == today and row[1]
+            if len(row) >= 4 and _birthday_mmdd(row[3]) == today and row[1]
         ]
     except Exception:
         return []
@@ -1031,7 +1130,7 @@ def get_completed_goals(cycle_id: str | None = None) -> dict[str, set[str]]:
         rows = _sheets_get(token, "完成!A:D")
         result: dict[str, set[str]] = {}
         for row in rows[1:]:
-            if len(row) >= 3 and row[0] == cycle_id:
+            if len(row) >= 3 and _same_day(row[0], cycle_id):
                 member, goal = row[1], row[2]
                 result.setdefault(member, set()).add(goal)
         return result

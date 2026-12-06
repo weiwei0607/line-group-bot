@@ -172,7 +172,9 @@ SQLite (bot_state.db + tts_store.db)
 | `GROQ_API_KEY` | Groq API key（AI 回覆的第一順位；沒設就全部落到 Gemini） | ✅ |
 | `GEMINI_API_KEY` | Google Gemini API key（Groq 失敗時的備援；語音轉文字、每週測驗／作業直接用它） | ✅ |
 | `RENDER_EXTERNAL_URL` | Render 部署網址（Render 會自動帶入，不用自己設） | ✅ |
-| `CRON_SECRET` | `/daily_push`（早安推播）的 Bearer 密鑰；沒設該端點一律回 403 | ❌ |
+| `CRON_SECRET` | `/daily_push`（早安推播）與 `/cron/tick`（排程 tick）的 Bearer 密鑰；沒設 `/daily_push` 回 403、`/cron/tick` 回 404 | ❌ |
+| `DISABLE_TICK_SCHEDULER` | 設 `1` 關閉 tick 排程 | ❌ |
+| `ENABLE_INPROCESS_SCHEDULER` | 設 `1` 多開行程內排程（多一個 tick 來源） | ❌ |
 | `TELEGRAM_BOT_TOKEN` | Telegram bot token（監控告警） | ❌ |
 | `TELEGRAM_CHAT_ID` | Telegram chat ID（監控告警） | ❌ |
 | `RAPIDAPI_KEY` | RapidAPI key（翻譯/電影等額度服務） | ❌ |
@@ -185,6 +187,67 @@ SQLite (bot_state.db + tts_store.db)
 3. 設定上述環境變數
 4. 在 LINE Developers Console 設定 Webhook URL：`https://<your-app>.onrender.com/callback`
 5. 機器人加入群組後即可使用
+
+---
+
+## ⏰ 排程怎麼運作
+
+GitHub Actions 的 cron 不準：實測一天只跑幾次，有時整週不跑。
+所以排程不再靠它準時，改成「有人敲門就檢查一下」。
+
+### 五個排程工作（台北時間）
+
+| 工作 | 視窗 | 送到哪 |
+|------|------|--------|
+| `goal_reminder` | 每天 21:00–23:30 | LINE 群組 |
+| `silence_check` | 每天 12:00–20:00 | LINE 群組 |
+| `weekly_review` | 週日 20:00–23:30 | LINE 群組 |
+| `weekly_quiz` | 週日 10:00–20:00 | Telegram（只給主人） |
+| `weekly_homework` | 週一 09:00–20:00 | Telegram（只給主人） |
+
+`daily_summary`、`evening_greeting`、`line_group` 沒有排程，要用只能手動跑。
+
+### 規則
+- 視窗內第一次有 tick 進來，就跑該工作。
+- 每個工作每個台北日最多跑一次。
+- 「今天跑過了」的標記存在 Google Sheet 的 settings 分頁（`<工作>_last_run`）。
+- 成功送出之後才寫標記；失敗不寫，下一次 tick 會再試。
+- 標記是共用的，重啟、多個 tick、GitHub 偶爾跑一次都不會重複發送。
+
+### tick 從哪來
+- 每一則進來的 LINE 訊息
+- `/ping`
+- `/cron/tick`（要帶 `CRON_SECRET`）
+- GitHub Actions 的 keep-alive（有跑到的時候）
+- 選填：`ENABLE_INPROCESS_SCHEDULER=1`
+
+### 實際上代表什麼
+- 沒人說話又沒人敲門的日子，工作可能晚發，甚至整個視窗都錯過。
+- 建議另外設一個外部 pinger，每 5 分鐘敲一次，這樣就穩了。
+
+### 設定外部 pinger（任何 uptime 監控服務都可以）
+1. 找一個能定時打網址的 uptime 監控服務，註冊帳號。
+2. 新增一個 HTTP(S) 監控。
+3. 網址填 `https://<your-app>.onrender.com/ping`。
+4. 檢查間隔設 5 分鐘（服務允許的最短間隔也行，越短越好）。
+5. 儲存後，確認服務顯示監控成功。
+6. 想直接觸發排程檢查：改打 `https://<your-app>.onrender.com/cron/tick`，
+   並帶 `Authorization: Bearer <CRON_SECRET>`（服務不能設 header 的話用 `?key=<CRON_SECRET>`）。
+   只打 `/ping` 就已經算 tick。
+
+### GitHub Actions 的 cron 還在嗎
+- 還在。其他 workflow 的 cron 一行都沒動，當作備援。
+- 它們就算跟 tick 同一天都跑，也不會重複發送，因為共用同一個標記。
+- `keep_alive.yml` 在 `/ping` 之後會多打一次 `/cron/tick`（有設 `CRON_SECRET` 才打）。
+  它只印 HTTP 狀態，打不通也不會讓 job 失敗。
+
+### 全部關掉
+- 設環境變數 `DISABLE_TICK_SCHEDULER=1`，tick 排程整個停用。
+
+### 手動補跑
+- 到 GitHub 的 Actions 頁面，選該工作的 workflow，按 Run workflow（`workflow_dispatch`）。
+- 當天已經跑過的話，會顯示 already，不會重發。
+- 要強制重跑才設 `FORCE_RUN=1`（目前只確認 `daily_summary.py` 支援）。
 
 ---
 

@@ -139,7 +139,8 @@ def get_festival(date=None):
 
     同一天可能同時是兩個節日（例如兒童節碰上清明），會用頓號串起來。
     """
-    d = date or datetime.date.today()
+    # 主機是 UTC：台北 00:00–08:00 時 date.today() 還是昨天，要用台北日期
+    d = date or datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).date()
     if isinstance(d, datetime.datetime):
         d = d.date()
 

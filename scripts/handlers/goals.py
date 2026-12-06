@@ -153,11 +153,11 @@ def handle_checkin(member, text, user_goals=None):
             pass  # 其他錯誤忽略，繼續顯示正常提示
         # 診斷：直接讀 Sheets 原始資料，繞過快取和异常捕獲
         try:
-            from goal_tracker import _get_token, _sheets_get, get_cycle_info, GOAL_SHEET_ID
+            from goal_tracker import _get_token, _sheets_get, get_cycle_info, GOAL_SHEET_ID, _same_day
             cid, day, total = get_cycle_info()
             tok = _get_token()
             raw_rows = _sheets_get(tok, "目標!A:C")
-            raw_owners = [r[1] for r in raw_rows[1:] if len(r) >= 3 and r[0] == cid]
+            raw_owners = [r[1] for r in raw_rows[1:] if len(r) >= 3 and _same_day(r[0], cid)]
             sheet_ok = f"{len(raw_owners)} 人"
         except Exception:
             # 讀不到目標是讀取失敗，不是沒設目標

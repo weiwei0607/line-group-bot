@@ -23,6 +23,7 @@ import logging
 import threading
 import time
 from collections import OrderedDict
+from datetime import datetime, timedelta, timezone
 
 logger = logging.getLogger(__name__)
 
@@ -60,7 +61,8 @@ def _now() -> str:
     try:
         return _ms()._now_str()
     except Exception:
-        return time.strftime("%Y-%m-%d %H:%M")
+        # 主機是 UTC，退路也要用台北時間，和 memory_store 寫的一致
+        return datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M")
 
 
 def _ensure_tab() -> None:
