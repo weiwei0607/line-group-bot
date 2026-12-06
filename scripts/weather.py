@@ -438,26 +438,24 @@ def get_exchange_rate(text):
 
 # ─── Countdown ────────────────────────────────────────────
 
-# 點分隔的「3.5」後面接單位就是數量，不是 3/5
+# 點分隔的「3.5」緊接單位就是數量，不是 3/5。單位要直接黏在數字後面（中間有空白就是標籤：
+# 「倒數 10.31 萬聖節」）；單字的單位後面不能再接中文字（「1.28年夜飯」「3.14度假」的年、度是詞的開頭）。
 _CD_UNIT_RE = re.compile(
-    r'\s*(?:小時|鐘頭|分鐘|分|秒|公斤|公里|公分|公尺|公升|斤|kg|km|cm|%|％|倍|元|塊|萬|千|百|歲|年|個月|週|周|天|次|杯|度|折|趴)',
+    r'(?:小時|鐘頭|分鐘|公斤|公里|公分|公尺|公升|個月|(?:kg|km|cm)(?![A-Za-z])|%|％'
+    r'|[分秒斤倍元塊萬千百歲年週周天次杯度折趴](?![\u4e00-\u9fff]))',
     re.IGNORECASE)
 
 
 def _cd_is_decimal(text, match):
-    """點分隔、沒有年份的「月.日」是不是其實是小數。match 的 group(1)、group(3) 是月、日。"""
+    """點分隔、沒有年份的「月.日」是不是其實是小數。只看正面證據：
+    是更長數字的一部分、月日超出範圍、或緊接單位。match 的 group(1)、group(3) 是月、日。"""
     before, after = text[:match.start()], text[match.end():]
     m, d = int(match.group(1)), int(match.group(3))
     if re.search(r'[\d.]$', before) or re.match(r'[\d.]', after):
         return True  # 55.5 的一部分、1.2.3 版本號
     if not (1 <= m <= 12 and 1 <= d <= 31):
         return True
-    if _CD_UNIT_RE.match(after):
-        return True
-    # 個位數的「1.5」最常是小數：要明講「倒數 1.5」或緊接「還有幾天／號／日」才當日期
-    if len(match.group(3)) == 1:
-        return not (re.search(r'倒數\s*$', before) or re.match(r'\s*(?:還有幾天|[日號])', after))
-    return False
+    return bool(_CD_UNIT_RE.match(after))
 
 
 def _next_feb29(today):
@@ -507,8 +505,13 @@ def handle_countdown(text):
                 label = f"{m}/{d}"
             except ValueError:
                 if (m, d) == (2, 29):
-                    # 今年 2/29 不存在，或閏年的 2/29 已過、明年沒有
-                    no_leap_year = y if (now.month, now.day) <= (2, 29) else y + 1
+                    # 下一個二月所在的年份有 2/29 就照常倒數（2027 年底問 → 2028/2/29），沒有才說明
+                    feb_year = y if now.month <= 2 else y + 1
+                    nxt = _next_feb29(now.date())
+                    if nxt.year == feb_year:
+                        target, label = nxt, "2/29"
+                    else:
+                        no_leap_year = feb_year
             break
 
     if no_leap_year is not None:

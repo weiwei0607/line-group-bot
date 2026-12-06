@@ -64,8 +64,12 @@ def _parse_reminder_date(s: str, now: datetime | None = None) -> str | None:
             return t.strftime("%Y-%m-%d")
         except ValueError:
             if (mo, dy) == (2, 29):
-                # 今年的 2/29 不存在，或閏年的 2/29 已過、明年沒有
-                raise ReminderNoLeapDay(today.year if (today.month, today.day) <= (2, 29) else today.year + 1)
+                # 下一個二月所在的年份有 2/29 就記那天（2027 年底記 → 2028-02-29），沒有才說明
+                feb_year = today.year if today.month <= 2 else today.year + 1
+                try:
+                    return _d(feb_year, 2, 29).strftime("%Y-%m-%d")
+                except ValueError:
+                    raise ReminderNoLeapDay(feb_year)
             return None
     return None
 
