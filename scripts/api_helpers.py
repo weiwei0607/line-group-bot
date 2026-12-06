@@ -1295,6 +1295,11 @@ def _answer_other_date(text: str, now):
                 if nxt >= today:
                     break
                 year += 1
+            # 閏年 2/29 已過、明年又沒有 2/29 時 _yearly_dates 也會回 []，這時今年是有 2/29 的
+            try:
+                return _yearly("2/29", [date(asked, 2, 29), nxt], m.group(1))
+            except ValueError:
+                pass
             return f"{asked}年沒有 2/29（不是閏年），下一個 2/29 是 {_fmt_day(nxt)} 📅{today_note}"
         return None  # 2/30、13/1 這種不像日期的照舊交給 LLM（既有測試 test_impossible_dates_are_not_invented）
 

@@ -1045,6 +1045,11 @@ def get_weather_v2(text: str) -> str:
     date_result = _parse_date_offset(text, anywhere=True)
     if date_result:
         offset, desc = date_result
+        # 「這週X」這週已經過了：天氣不會是在問過去，改查下一個X（解析器照舊回負數，
+        # 因為「這週X」的定義是本週那天；上週X 標籤是「上週」，不會進來）
+        if offset < 0 and desc.startswith("本週"):
+            offset += 7
+            desc = "下週" + desc[2:]
         if offset < 0:
             return f"❌ {desc}已經過了，天氣預報只能查今天起7天內喔"
         if offset >= 7:

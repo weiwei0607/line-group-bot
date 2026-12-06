@@ -204,9 +204,12 @@ class TestWeatherOffsetsExhaustive(unittest.TestCase):
         forecast = [{"condition": "晴", "temp_max": 25, "temp_min": 18, "rain_prob": 10}] * 7
         with mock.patch.object(weather, "_get_om_forecast", return_value=forecast):
             with mock.patch.object(weather, "datetime", utc_clock(wed)):
-                # 週三問這週一：已經過了，不能變成下週一的預報
+                # 週三問這週一：解析器照舊是 -2（本週一），但天氣不會問過去，改回下週一（11/30）的預報
                 self.assertEqual(weather._parse_date_offset("這週一天氣", anywhere=True)[0], -2)
-                self.assertIn("已經過了", weather.get_weather_v2("這週一天氣"))
+                out = weather.get_weather_v2("這週一天氣")
+                self.assertNotIn("已經過了", out)
+                self.assertIn("下週星期一", out)
+                self.assertIn("11/30（一）", out)
                 self.assertIn("已經過了", weather.get_weather_v2("上禮拜五會下雨嗎"))
                 self.assertIn("超出7天預報範圍", weather.get_weather_v2("下週三天氣"))
             with mock.patch.object(weather, "datetime", utc_clock(sun)):
