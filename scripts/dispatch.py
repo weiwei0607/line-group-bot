@@ -57,7 +57,7 @@ def _cmd_fun_fact(_text: str) -> str:
 
 def _cmd_cocktail(text: str) -> str:
     # 「今日調酒 馬丁尼」→ 指定調酒；沒帶名字就隨機
-    m = re.match(r'^(?:今日調酒|調酒)\s*(.+)$', text)
+    m = re.match(r'^(?:今日調酒|調酒)\s*(.+)$', text, re.MULTILINE)  # 多行訊息只取第一行當名字
     return fetch_cocktail(m.group(1).strip() if m else None)
 
 
@@ -65,9 +65,18 @@ def _cmd_meal(_text: str) -> str:
     return fetch_random_meal()
 
 
+# fetch_exercise 的部位表只認「胸部／腿部／背部…」，單字或口語說法原樣丟給 API 會找不到
+_BODY_PART_ALIASES = {
+    "胸": "胸部", "胸肌": "胸部", "腿": "腿部", "大腿": "腿部", "背": "背部", "背肌": "背部",
+    "手": "手臂", "臂": "手臂", "肩": "肩膀", "肩部": "肩膀", "腹": "腹部", "腹肌": "腹部",
+    "肚子": "腹部", "核心": "腹部", "小腿肚": "小腿", "心肺": "有氧",
+}
+
+
 def _cmd_exercise(text: str) -> str:
     # 只把指令後面的部位傳下去；「今日運動」沒有部位 → 隨機
     part = re.sub(r'^(今日運動|找運動|來運動|來健身|運動建議|健身建議)\s*', '', text).strip()
+    part = _BODY_PART_ALIASES.get(part, part)
     return fetch_exercise(part or None)
 
 
@@ -223,7 +232,11 @@ def _whole(alternatives: str, flags=0):
 
 
 _SIGNS = '|'.join(_ZODIAC)
-_DATE = r'\d{1,4}[/\-.]\d{1,2}(?:[/\-.]\d{1,2})?'
+# 用點分隔的（12.25、2027.1.1）跟小數長得一樣：前面要是句首／空白／倒數／距離／到／離，
+# 後面要是句尾／還有／日／號／問號，才算日期（「距離車站1.5公里」「還差2.5」不是）。
+_DATE = (r'(?:\d{1,4}[/\-]\d{1,2}(?:[/\-.]\d{1,2})?'
+         r'|(?:(?<=倒數)|(?<=距離)|(?<=[到離\s])|^)\d{1,4}\.\d{1,2}(?:\.\d{1,2})?'
+         r'(?![\d.])(?=\s*(?:還有|[日號?？]|$)))')
 
 _SIMPLE_HANDLERS = [
     (_whole(r'今日\s*(?:' + _SIGNS + r')座?(?:運勢)?'), _cmd_horoscope),

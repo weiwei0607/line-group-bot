@@ -211,14 +211,15 @@ GitHub Actions 的 cron 不準：實測一天只跑幾次，有時整週不跑�
 - 視窗內第一次有 tick 進來，就跑該工作。
 - 每個工作每個台北日最多跑一次。
 - 「今天跑過了」的標記存在 Google Sheet 的 settings 分頁（`<工作>_last_run`）。
-- 成功送出之後才寫標記；失敗不寫，下一次 tick 會再試。
-- 標記是共用的，重啟、多個 tick、GitHub 偶爾跑一次都不會重複發送。
+- 成功送出之後才寫標記；一則都沒送出才算失敗，之後的 tick 會再試（一天最多 3 次，每次至少隔 10 分鐘）。
+- 一次要發好幾則時，只要有一則送出就寫標記，沒送出的那幾則改發 Telegram 告警，不會整包重發。
+- 標記是共用的，重啟、多個 tick 都不會重複發送。
 
 ### tick 從哪來
 - 每一則進來的 LINE 訊息
 - `/ping`
 - `/cron/tick`（要帶 `CRON_SECRET`）
-- GitHub Actions 的 keep-alive（有跑到的時候）
+- GitHub Actions 的 keep-alive，以及五個排程 workflow 的定時（有跑到的時候）
 - 選填：`ENABLE_INPROCESS_SCHEDULER=1`
 
 ### 實際上代表什麼
@@ -236,8 +237,9 @@ GitHub Actions 的 cron 不準：實測一天只跑幾次，有時整週不跑�
    只打 `/ping` 就已經算 tick。
 
 ### GitHub Actions 的 cron 還在嗎
-- 還在。其他 workflow 的 cron 一行都沒動，當作備援。
-- 它們就算跟 tick 同一天都跑，也不會重複發送，因為共用同一個標記。
+- 還在，cron 一行都沒動，但作用變了：定時觸發時只會去打伺服器的 `/ping`（有設 `CRON_SECRET` 再打 `/cron/tick`），由伺服器在視窗內執行。
+- 這樣 GitHub 的定時和伺服器自己的 tick 不會同時各發一次。
+- 只有從 Actions 頁面手動按 Run workflow，才會在 GitHub 上直接跑腳本。
 - `keep_alive.yml` 在 `/ping` 之後會多打一次 `/cron/tick`（有設 `CRON_SECRET` 才打）。
   它只印 HTTP 狀態，打不通也不會讓 job 失敗。
 

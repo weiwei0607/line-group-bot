@@ -83,8 +83,50 @@ class TestParser(unittest.TestCase):
             self.assertEqual(gt.parse_sheet_datetime(v).date(), dt.date(), v)
 
     def test_garbage(self):
-        for v in (None, "", "abc", "13/45/2026", "打卡", "5", 3):
+        for v in (None, "", "abc", "13/45/2026", "打卡", "5", 3, "阿明", "12/6", "2026",
+                  "0912345678", "0912-345-678", "+886912345678", "12", "2026年13月6日"):
             self.assertIsNone(gt.parse_sheet_datetime(v), v)
+
+    def test_chinese_and_iso_tz_forms(self):
+        cases = {
+            "2026年12月6日": (2026, 12, 6, 0, 0),
+            "2026年12月6日 21:03:11": (2026, 12, 6, 21, 3),
+            "2026年12月6日 下午9:03:11": (2026, 12, 6, 21, 3),
+            "2026年12月6日下午9:03": (2026, 12, 6, 21, 3),
+            "2026年12月6日 上午12:05": (2026, 12, 6, 0, 5),
+            "2026-12-06T21:03:11+08:00": (2026, 12, 6, 21, 3),
+            "2026-12-06T21:03:11+0800": (2026, 12, 6, 21, 3),
+            # UTC 16:30 = 台北隔天 00:30
+            "2026-12-31T16:30:00Z": (2027, 1, 1, 0, 30),
+            "2026-12-06T13:03:11.123Z": (2026, 12, 6, 21, 3),
+            "2026-12-06T08:00:00-05:00": (2026, 12, 6, 21, 0),
+        }
+        for v, want in cases.items():
+            p = gt.parse_sheet_datetime(v)
+            self.assertIsNotNone(p, v)
+            self.assertEqual(p.utcoffset(), timedelta(hours=8), v)
+            self.assertEqual((p.year, p.month, p.day, p.hour, p.minute), want, v)
+
+    def test_no_day_month_guess(self):
+        # 6/12/2026 一律當 M/D/Y（6 月 12 日），不猜 D/M/Y
+        self.assertEqual(gt.parse_sheet_datetime("6/12/2026").date(), datetime(2026, 6, 12).date())
+
+    def test_fast_path_matches_slow_path(self):
+        cells = []
+        for now in list(_hours())[::3]:
+            cells += [str(x) for x in _display_formats(now)]
+            cells += [str(x) for x in _display_formats(now, with_time=False)]
+        cells += ["2026-02-30", "2026-02-30 10:00", "2026-12-06 25:00", "2026-12-06 21:61",
+                  "2026-12-06 21:03:61", "0000-01-01", " 2026-12-06 ", "2026-12-06T21:03:11Z",
+                  "2026年12月6日 下午9:03", "abc", ""]
+        for c in cells:
+            slow = gt.parse_sheet_datetime(c)
+            self.assertEqual(gt._cell_date(c), slow.strftime("%Y-%m-%d") if slow else None, c)
+
+    def test_fast_path_used_for_written_format(self):
+        with mock.patch.object(gt, "parse_sheet_datetime", side_effect=AssertionError("slow")):
+            self.assertEqual(gt._cell_date("2026-12-06 21:03"), "2026-12-06")
+            self.assertEqual(gt._cell_date("2026-12-06"), "2026-12-06")
 
 
 class TestCycleProperties(unittest.TestCase):

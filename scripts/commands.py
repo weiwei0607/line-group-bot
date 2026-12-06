@@ -223,19 +223,20 @@ _TEXT_DISPATCH = {
     "最新新聞": lambda: fetch_news(),
 }
 
+# re.MULTILINE：參數是單行的（歌名、片名…），多行訊息只取第一行；不加的話 `.+$` 遇到換行就整個不命中
 _REGEX_DISPATCH = [
-    (re.compile(r"^找歌\s*(.+)$"), lambda match: fetch_spotify_track(match.group(1).strip())),
-    (re.compile(r"^查電影\s*(.+)$"), lambda match: fetch_imdb(match.group(1).strip())),
-    (re.compile(r"^在哪看\s*(.+)$"), lambda match: fetch_streaming(match.group(1).strip())),
-    (re.compile(r"^查超英\s*(.+)$"), lambda match: fetch_superhero(match.group(1).strip())),
-    (re.compile(r"^國家\s+(.+)$"), lambda match: fetch_country(match.group(1).strip())),
-    (re.compile(r"^找書\s*(.+)$"), lambda match: fetch_book(match.group(1).strip())),
-    (re.compile(r"^查日文\s*(.+)$"), lambda match: fetch_jisho(match.group(1).strip())),
-    (re.compile(r"^漢字\s*([^\s])$"), lambda match: fetch_kanji(match.group(1))),
-    (re.compile(r"^查西文\s*(.+)$"), lambda match: fetch_spanish(match.group(1).strip())),
-    (re.compile(r"^熱量\s+(.+)$"), lambda match: fetch_nutrition(match.group(1).strip())),
-    (re.compile(r"^食譜\s+(.+)$"), lambda match: fetch_recipe_by_ingredient(match.group(1).strip())),
-    (re.compile(r"^縮網址\s+(.+)$"), lambda match: shorten_url(match.group(1).strip())),
+    (re.compile(r"^找歌\s*(.+)$", re.MULTILINE), lambda match: fetch_spotify_track(match.group(1).strip())),
+    (re.compile(r"^查電影\s*(.+)$", re.MULTILINE), lambda match: fetch_imdb(match.group(1).strip())),
+    (re.compile(r"^在哪看\s*(.+)$", re.MULTILINE), lambda match: fetch_streaming(match.group(1).strip())),
+    (re.compile(r"^查超英\s*(.+)$", re.MULTILINE), lambda match: fetch_superhero(match.group(1).strip())),
+    (re.compile(r"^國家\s+(.+)$", re.MULTILINE), lambda match: fetch_country(match.group(1).strip())),
+    (re.compile(r"^找書\s*(.+)$", re.MULTILINE), lambda match: fetch_book(match.group(1).strip())),
+    (re.compile(r"^查日文\s*(.+)$", re.MULTILINE), lambda match: fetch_jisho(match.group(1).strip())),
+    (re.compile(r"^漢字\s*([^\s])$", re.MULTILINE), lambda match: fetch_kanji(match.group(1))),
+    (re.compile(r"^查西文\s*(.+)$", re.MULTILINE), lambda match: fetch_spanish(match.group(1).strip())),
+    (re.compile(r"^熱量\s+(.+)$", re.MULTILINE), lambda match: fetch_nutrition(match.group(1).strip())),
+    (re.compile(r"^食譜\s+(.+)$", re.MULTILINE), lambda match: fetch_recipe_by_ingredient(match.group(1).strip())),
+    (re.compile(r"^縮網址\s+(.+)$", re.MULTILINE), lambda match: shorten_url(match.group(1).strip())),
 ]
 
 
@@ -285,6 +286,13 @@ _GOAL_CHAT_RE = re.compile(
     r'|(?:好|很|超|真|太|有點)?(?:難|煩|麻煩|累)[了喔啊耶啦呀哦吧\s!！。~～]*'
     r')$', re.DOTALL)
 _GOAL_USAGE = "格式：設目標：目標1 / 目標2 / 目標3"
+
+# 「打卡」後面只有語助詞／問號（打卡了嗎、打卡成功了嗎、打卡了沒）是在問，不是打卡：
+# 原本會記成一筆內容「了嗎」的打卡。「打卡」「打卡！」照舊算打卡（後面只有驚嘆號／句號）。
+_CHECKIN_CHAT_RE = re.compile(
+    r'^打卡\s*(?:成功|完成|好|過)?[\s!！。.~～，,]*[了沒有嗎吧呢啊喔哦耶啦嘛呀囉?？]'
+    r'[了沒有嗎吧呢啊喔哦耶啦嘛呀囉\s?？!！。.~～，,]*$')
+_CHECKIN_HINT = "要打卡請輸入「打卡 今天做了什麼」\n想看今天誰打卡了，輸入「今日打卡」😊"
 
 # 「叫我＋常見動作／時間」是在講話，不是改暱稱（暱稱是目標／打卡的 key，改錯會對不上）
 _NICK_DENY_RE = re.compile(
@@ -555,7 +563,8 @@ def handle_message(event):
                     from linebot.v3.messaging import AudioMessage
                     from line_push import reply_audio
                     reply_audio(event.reply_token, audio_url, duration)
-                    reply_text = None  # 已經用掉 reply_token
+                    # reply_token 已經用掉：直接結束，不能再往下掉進 @ 對話（會失敗改 push，回兩次）
+                    return
                 else:
                     reply_text = "🔊 語音生成失敗"
             except Exception as exc:
@@ -564,7 +573,8 @@ def handle_message(event):
                 reply_text = f"🔊 測試失敗: {exc}"
 
     # ── TTS 語音 ──
-    elif m := re.match(r"^(?:念|唸|說|讀)(?:出來)?\s*(.+)", text):
+    # 指令字後面要有空白或冒號（README：說 [文字]）；「說真的…」「讀書好累」是聊天，不能唸給全群聽
+    elif m := re.match(r"^(?:念|唸|說|讀)(?:出來)?(?:\s+|\s*[:：]\s*)(\S.*)", text, re.DOTALL):
         to_speak = m.group(1).strip()
         base_url = os.environ.get("RENDER_EXTERNAL_URL", "")
         if not base_url:
@@ -581,7 +591,8 @@ def handle_message(event):
                     duration = min(len(to_speak) * 300 + 1000, 60000)
                     audio_url = f"{base_url}/tts/{fname}"
                     reply_audio(event.reply_token, audio_url, duration)
-                    reply_text = None  # 已經用掉 reply_token
+                    # reply_token 已經用掉：直接結束，不能再往下掉進 @ 對話（會失敗改 push，回兩次）
+                    return
                 else:
                     reply_text = "🔊 語音合成暫時失敗，請稍後再試 😢"
             except Exception as exc:
@@ -670,6 +681,9 @@ def handle_message(event):
             reply_text = "\n".join(lines)
 
     # ── 十日目標：打卡 ──
+    elif _CHECKIN_CHAT_RE.match(text):
+        reply_text = _CHECKIN_HINT
+
     elif text.startswith("打卡") and text != "打卡進度":  # 「打卡進度」只會在等翻譯內容時走到這裡
         try:
             cycle_id, _, _ = get_cycle_info()
@@ -738,7 +752,7 @@ def handle_message(event):
         reply_text = fetch_tldr(m.group(1).strip())
 
     # ── YouTube 搜尋 ──
-    elif m := re.match(r'^找影片\s+(.+)$', text):
+    elif m := re.match(r'^找影片\s+(.+)$', text, re.MULTILINE):
         _async_push(reply_token, "🎬 搜尋影片中...", fetch_youtube, m.group(1).strip())
         return
 
@@ -814,7 +828,7 @@ def handle_message(event):
         reply_text = q if q else "✨ 今天也要加油！"
 
     # ── 寶可夢詳細 ──
-    elif m := re.match(r'^寶可夢\s*(.+)$', text):
+    elif m := re.match(r'^寶可夢\s*(.+)$', text, re.MULTILINE):
         result = fetch_pokemon_detail(m.group(1).strip())
         if isinstance(result, tuple):
             reply_text, reply_image_url = result
@@ -878,7 +892,7 @@ def handle_message(event):
     # ── 食譜 [食材] ──
 
     # ── QR Code ──
-    elif m := re.match(r'^QR\s+(.+)$', text, re.IGNORECASE):
+    elif m := re.match(r'^QR\s+(.+)$', text, re.IGNORECASE | re.DOTALL):
         url_or_text = m.group(1).strip()
         qr_text, qr_img = fetch_qr_code(url_or_text)
         reply_text = qr_text

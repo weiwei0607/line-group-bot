@@ -13,6 +13,7 @@ import time
 import logging
 import threading
 import calendar
+import functools
 import requests
 from datetime import datetime, timezone, timedelta
 
@@ -106,10 +107,15 @@ def _now():
 _SHEETS_EPOCH = datetime(1899, 12, 30)
 _DATE_RE = re.compile(
     r"^\s*(?:(?P<y1>\d{4})[-/.](?P<m1>\d{1,2})[-/.](?P<d1>\d{1,2})"
+    r"|(?P<y3>\d{4})年(?P<m3>\d{1,2})月(?P<d3>\d{1,2})日"
     r"|(?P<m2>\d{1,2})/(?P<d2>\d{1,2})/(?P<y2>\d{4}))"
-    r"(?:[ T]+(?P<ap1>上午|下午|AM|PM|am|pm)?\s*(?P<H>\d{1,2}):(?P<M>\d{2})(?::(?P<S>\d{2})(?:\.\d+)?)?"
-    r"\s*(?P<ap2>上午|下午|AM|PM|am|pm)?)?\s*$"
+    # 時間前要有空白或 T；「…日」後面可直接接時間（2026年12月6日下午9:03）
+    r"(?:(?:[ T]+|(?<=日))(?P<ap1>上午|下午|AM|PM|am|pm)?\s*(?P<H>\d{1,2}):(?P<M>\d{2})(?::(?P<S>\d{2})(?:\.\d+)?)?"
+    r"\s*(?P<ap2>上午|下午|AM|PM|am|pm)?"
+    r"(?P<tz>Z|[+-]\d{2}:?\d{2})?)?\s*$"
 )
+# 寫入格式本身（YYYY-MM-DD 或 YYYY-MM-DD HH:MM[:SS]，無時區）：前 10 字就是台北日期，不必完整解析
+_PLAIN_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}(?: \d{1,2}:\d{2}(?::\d{2})?)?")
 
 
 def parse_sheet_datetime(value, allow_serial: bool = True):
@@ -124,14 +130,26 @@ def parse_sheet_datetime(value, allow_serial: bool = True):
         m = _DATE_RE.match(s)
         if m:
             try:
-                y = int(m["y1"] or m["y2"]); mo = int(m["m1"] or m["m2"]); d = int(m["d1"] or m["d2"])
+                y = int(m["y1"] or m["y2"] or m["y3"])
+                mo = int(m["m1"] or m["m2"] or m["m3"])
+                d = int(m["d1"] or m["d2"] or m["d3"])
                 h = int(m["H"] or 0); mi = int(m["M"] or 0); sec = int(m["S"] or 0)
                 ap = (m["ap1"] or m["ap2"] or "").upper()
                 if ap in ("下午", "PM") and h < 12:
                     h += 12
                 elif ap in ("上午", "AM") and h == 12:
                     h = 0
-                return datetime(y, mo, d, h, mi, sec, tzinfo=TW_TZ)
+                tz = TW_TZ
+                if m["tz"]:
+                    # 帶時區的 ISO 字串：照它的時區解讀，再換成台北
+                    t = m["tz"]
+                    if t == "Z":
+                        tz = timezone.utc
+                    else:
+                        sign = -1 if t[0] == "-" else 1
+                        digits = t[1:].replace(":", "")
+                        tz = timezone(sign * timedelta(hours=int(digits[:2]), minutes=int(digits[2:])))
+                return datetime(y, mo, d, h, mi, sec, tzinfo=tz).astimezone(TW_TZ)
             except ValueError:
                 return None
         try:
@@ -145,8 +163,28 @@ def parse_sheet_datetime(value, allow_serial: bool = True):
     return naive.replace(tzinfo=TW_TZ)
 
 
+@functools.lru_cache(maxsize=4096)
+def _valid_ymd(ymd: str) -> bool:
+    y, mo, d = int(ymd[:4]), int(ymd[5:7]), int(ymd[8:10])
+    return y >= 1 and 1 <= mo <= 12 and 1 <= d <= calendar.monthrange(y, mo)[1]
+
+
+@functools.lru_cache(maxsize=4096)
+def _valid_hms(hms: str) -> bool:
+    parts = [int(x) for x in hms.split(":")] + [0]
+    return parts[0] < 24 and parts[1] < 60 and parts[2] < 60
+
+
 def _cell_date(value) -> str | None:
     """儲存格 → 'YYYY-MM-DD'（台北）；認不得回 None。"""
+    if isinstance(value, str) and _PLAIN_DATE_RE.fullmatch(value):
+        # 快速路徑：聊天記錄每列都會走到，大多是原樣寫入格式。
+        # 檢查與完整解析相同（不合法的日期或時間一樣回 None），結果必須一致
+        if not _valid_ymd(value[:10]):
+            return None
+        if len(value) > 10 and not _valid_hms(value[11:]):
+            return None
+        return value[:10]
     dt = parse_sheet_datetime(value)
     return dt.strftime("%Y-%m-%d") if dt else None
 
@@ -155,6 +193,9 @@ def _same_day(cell, date_str: str) -> bool:
     """儲存格是否與 'YYYY-MM-DD'（週期 ID、日期鍵）同一天；認不得時退回字串相等。"""
     if cell == date_str:
         return True
+    if isinstance(cell, str) and cell[:10] != date_str and _PLAIN_DATE_RE.fullmatch(cell):
+        # 寫入格式且日期前綴不同：一定不是同一天，不必驗證
+        return False
     return _cell_date(cell) == date_str
 
 

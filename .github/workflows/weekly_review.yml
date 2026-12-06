@@ -8,6 +8,8 @@ on:
 
 jobs:
   review:
+    # 只有從 Actions 頁面手動觸發才直接跑腳本
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -29,3 +31,25 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           FORCE_RUN: ${{ github.event_name == 'workflow_dispatch' && '1' || '' }}
         run: python weekly_review.py
+
+  # 排程觸發時不在這裡直接跑腳本：改成叫醒伺服器，由伺服器在時段內執行（一天一次）。
+  # 這樣 GitHub 的定時和伺服器自己的觸發不會同時各發一次。
+  tick:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Tick server
+        env:
+          RENDER_APP_URL: ${{ secrets.RENDER_APP_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          if [ -z "$RENDER_APP_URL" ]; then echo "RENDER_APP_URL secret not set"; exit 1; fi
+          curl -sS --max-time 90 --retry 2 --retry-delay 5 -o /dev/null \
+            -w "ping status=%{http_code}\n" "$RENDER_APP_URL/ping" \
+            || echo "ping failed (non-fatal)"
+          if [ -n "$CRON_SECRET" ]; then
+            curl -sS --max-time 120 -o /dev/null \
+              -H "Authorization: Bearer $CRON_SECRET" \
+              -w "tick status=%{http_code}\n" "$RENDER_APP_URL/cron/tick" \
+              || echo "tick failed (non-fatal)"
+          fi
