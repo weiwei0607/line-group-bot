@@ -11,6 +11,7 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 
 import scheduler_core as sc  # noqa: E402
+import state  # noqa: E402  conftest 已把 STATE_DB_PATH 指到暫存目錄
 
 TW = sc.TW_TZ
 
@@ -20,7 +21,10 @@ def tw(y, mo, d, h, mi=0):
 
 
 @pytest.fixture(autouse=True)
-def _clean(monkeypatch):
+def _clean(monkeypatch, tmp_path):
+    # 每個測試一個全新的 KV 資料庫，「今天已完成」紀錄不跨測試
+    monkeypatch.setattr(state, "DB_PATH", str(tmp_path / "sched_state.db"))
+    state._init()
     sc._reset_state()
     monkeypatch.delenv("DISABLE_TICK_SCHEDULER", raising=False)
     yield
@@ -195,16 +199,22 @@ def test_alert_once_per_day_and_sanitized(monkeypatch):
     fake_utils.send_telegram_alert = lambda msg: sent.append(msg)
     monkeypatch.setitem(sys.modules, "utils", fake_utils)
     t = tw(2026, 12, 8, 21, 0)
-    for k in range(3):
+    sc.run_due(t)
+    sc.run_due(t + timedelta(minutes=10))
+    assert len(sent) == 1  # 第二次失敗不告警
+    sc.run_due(t + timedelta(minutes=20))
+    assert len(sent) == 2  # 第三次失敗：放棄告警
+    for k in range(3, 10):
         sc.run_due(t + timedelta(minutes=10 * k))
-    assert len(sent) == 1
-    assert "goal_reminder" in sent[0]
-    assert "ValueError" in sent[0]
+    assert len(sent) == 2  # 每個 job 每天最多兩則
     assert "1/3" in sent[0]
-    assert "SECRET123" not in sent[0] and "http" not in sent[0]
+    assert "3 次" in sent[1] and "不再重試" in sent[1]
+    for msg in sent:
+        assert "goal_reminder" in msg and "ValueError" in msg
+        assert "SECRET123" not in msg and "http" not in msg
     # 隔天再失敗會再告警一次
     sc.run_due(tw(2026, 12, 9, 21, 0))
-    assert len(sent) == 2
+    assert len(sent) == 3
 
 
 def test_alert_failure_does_not_propagate(monkeypatch):
@@ -414,3 +424,98 @@ def test_run_due_disabled_runs_nothing(monkeypatch):
     assert set(out.values()) == {"disabled"}
     for m in calls.values():
         m.assert_not_called()
+
+
+# ---------- 本地 KV 的「今天已完成」紀錄（R1）、放棄告警（R3） ----------
+
+@pytest.mark.parametrize("ret", ["sent", "already", "skipped"])
+def test_restart_after_done_does_not_call_runner_again(monkeypatch, ret):
+    # 模擬：送出成功但 Sheets 標記沒寫成，程序重啟（記憶體清空、KV 保留）
+    m = make_runners(monkeypatch, {"goal_reminder": ret})
+    t = tw(2026, 12, 8, 21, 0)
+    sc.run_due(t)
+    assert m["goal_reminder"].call_count == 1
+    assert state.kv_get("sched_done:goal_reminder:2026-12-08")
+    sc._reset_state()
+    m["goal_reminder"].return_value = "sent"  # 若再被呼叫就會重送
+    assert sc.run_due(t + timedelta(minutes=30))["goal_reminder"] == "already"
+    assert m["goal_reminder"].call_count == 1
+
+
+def test_failed_run_writes_no_kv_record(monkeypatch):
+    make_runners(monkeypatch, {"goal_reminder": RuntimeError("x")})
+    monkeypatch.setattr(sc, "_alert", mock.Mock())
+    sc.run_due(tw(2026, 12, 8, 21, 0))
+    assert state.kv_get("sched_done:goal_reminder:2026-12-08") is None
+
+
+def test_kv_read_once_per_job_per_day(monkeypatch):
+    make_runners(monkeypatch, {"goal_reminder": RuntimeError("x")})
+    monkeypatch.setattr(sc, "_alert", mock.Mock())
+    get = mock.Mock(return_value=None)
+    monkeypatch.setattr(state, "kv_get", get)
+    t = tw(2026, 12, 8, 21, 0)
+    for k in range(6):
+        sc.run_due(t + timedelta(minutes=5 * k))
+    keys = [c.args[0] for c in get.call_args_list]
+    assert keys.count("sched_done:goal_reminder:2026-12-08") == 1
+
+
+def test_kv_layer_raising_scheduler_still_runs(monkeypatch, caplog):
+    m = make_runners(monkeypatch)
+    monkeypatch.setattr(state, "kv_get", mock.Mock(side_effect=RuntimeError("db /secret/path")))
+    monkeypatch.setattr(state, "kv_set", mock.Mock(side_effect=OSError("disk full")))
+    t = tw(2026, 12, 8, 21, 0)
+    with caplog.at_level("WARNING", logger="scheduler_core"):
+        assert sc.run_due(t)["goal_reminder"] == "ran"
+        assert sc.run_due(t + timedelta(minutes=20))["goal_reminder"] == "already"
+    assert m["goal_reminder"].call_count == 1
+    text = caplog.text
+    assert "RuntimeError" in text and "OSError" in text
+    assert "/secret/path" not in text and "disk full" not in text
+
+
+def test_kv_import_failure_scheduler_still_runs(monkeypatch):
+    m = make_runners(monkeypatch)
+    monkeypatch.setitem(sys.modules, "state", None)  # import state 會丟 ImportError
+    assert sc.run_due(tw(2026, 12, 8, 21, 0))["goal_reminder"] == "ran"
+    assert m["goal_reminder"].call_count == 1
+
+
+def test_yesterday_kv_record_does_not_block_today(monkeypatch):
+    m = make_runners(monkeypatch)
+    sc.run_due(tw(2026, 12, 8, 21, 0))
+    sc._reset_state()
+    assert sc.run_due(tw(2026, 12, 9, 21, 0))["goal_reminder"] == "ran"
+    assert m["goal_reminder"].call_count == 2
+
+
+def test_give_up_alert_only_after_third_failure(monkeypatch):
+    make_runners(monkeypatch, {"silence_check": RuntimeError("x")})
+    alert = mock.Mock()
+    monkeypatch.setattr(sc, "_alert", alert)
+    t = tw(2026, 12, 8, 12, 0)
+    sc.run_due(t)
+    assert alert.call_count == 1
+    assert alert.call_args.kwargs.get("give_up") is False
+    sc.run_due(t + timedelta(minutes=10))
+    assert alert.call_count == 1
+    sc.run_due(t + timedelta(minutes=20))
+    assert alert.call_count == 2
+    assert alert.call_args.kwargs.get("give_up") is True
+    assert alert.call_args.args[:2] == ("silence_check", 3)
+    for k in range(3, 20):
+        sc.run_due(t + timedelta(minutes=10 * k))
+    assert alert.call_count == 2
+
+
+def test_no_give_up_alert_when_retry_succeeds(monkeypatch):
+    m = make_runners(monkeypatch)
+    m["goal_reminder"].side_effect = [RuntimeError("x"), RuntimeError("y"), "sent"]
+    alert = mock.Mock()
+    monkeypatch.setattr(sc, "_alert", alert)
+    t = tw(2026, 12, 8, 21, 0)
+    for k in range(5):
+        sc.run_due(t + timedelta(minutes=10 * k))
+    assert alert.call_count == 1
+    assert m["goal_reminder"].call_count == 3

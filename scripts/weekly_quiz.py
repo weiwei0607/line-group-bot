@@ -148,7 +148,7 @@ def run(now=None, *, force=False) -> str:
 
     content = get_quiz()
     if not content:
-        # 生成失敗就不發、也不標記已執行，讓 workflow 顯示失敗
+        # 生成失敗就不發、也不標記已執行，讓排程之後再試（手動跑時 workflow 顯示失敗）
         raise WeeklyQuizError()
 
     message = (

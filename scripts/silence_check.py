@@ -1,6 +1,6 @@
 """
 沉默偵測 — 群組超過 48 小時沒人說話就發訊息活化氣氛
-由 GitHub Actions 每 6 小時執行一次
+每天中午之後 (Asia/Taipei) 由 scheduler_core 的 tick 觸發；也可用 workflow 手動補跑
 """
 
 import os

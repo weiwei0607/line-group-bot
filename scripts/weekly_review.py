@@ -1,5 +1,5 @@
 """
-週末覆盤 — 由 GitHub Actions 每週日 20:00 (Asia/Taipei) 執行
+週末覆盤 — 每週日 20:00 之後 (Asia/Taipei) 由 scheduler_core 的 tick 觸發；也可用 workflow 手動補跑
 內容：本週期打卡排名 + 加油語
 支援：沒設目標、單一目標、多目標
 """

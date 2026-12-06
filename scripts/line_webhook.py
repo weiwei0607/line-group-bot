@@ -545,7 +545,7 @@ def _start_scheduler():
     要開之前仍得先確認沒有其他地方在送同樣的訊息。
     """
     if os.environ.get("ENABLE_INPROCESS_SCHEDULER", "") != "1":
-        logging.info("In-process scheduler disabled (GitHub Actions handles cron)")
+        logging.info("In-process scheduler disabled (tick scheduler handles the scheduled jobs)")
         return
     if not _is_scheduler_primary():
         logging.info("Scheduler skipped: another process already holds the lock")

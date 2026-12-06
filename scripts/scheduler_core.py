@@ -31,6 +31,7 @@ logger = logging.getLogger("scheduler_core")
 MAX_ATTEMPTS = 3
 RETRY_INTERVAL = timedelta(minutes=10)
 TICK_THROTTLE_SECONDS = 60.0
+DONE_KV_TTL_SECONDS = 36 * 3600
 
 
 @dataclass(frozen=True)
@@ -128,7 +129,8 @@ def _day_state(now_tw: datetime) -> dict:
     today = now_tw.date()
     if _state.get("date") != today:
         _state.clear()
-        _state.update(date=today, done={}, attempts={}, last_attempt={}, alerted=set())
+        _state.update(date=today, done={}, attempts={}, last_attempt={}, alerted=set(),
+                      kv_checked=set())
     return _state
 
 
@@ -149,6 +151,12 @@ def _precheck(job: Job, now_tw: datetime) -> str | None:
     st = _day_state(now_tw)
     if job.name in st["done"]:
         return "already"
+    # 重啟後記憶體是空的：每個 job 每天只查一次本地 KV，防止 Sheets 標記沒寫成時重送
+    if job.name not in st["kv_checked"]:
+        st["kv_checked"].add(job.name)
+        if _kv_done_get(job.name, now_tw):
+            st["done"][job.name] = "already"
+            return "already"
     attempts = st["attempts"].get(job.name, 0)
     if attempts >= MAX_ATTEMPTS:
         return "failed"
@@ -158,12 +166,39 @@ def _precheck(job: Job, now_tw: datetime) -> str | None:
     return None
 
 
-def _alert(job_name: str, attempts: int, exc: BaseException) -> None:
+def _done_key(job_name: str, now_tw: datetime) -> str:
+    return f"sched_done:{job_name}:{now_tw.date().isoformat()}"
+
+
+def _kv_done_get(job_name: str, now_tw: datetime) -> bool:
+    try:
+        import state
+        return bool(state.kv_get(_done_key(job_name, now_tw)))
+    except BaseException as e:  # KV 掛了排程照常運作
+        logger.warning("scheduler kv read failed for %s: %s", job_name, type(e).__name__)
+        return False
+
+
+def _kv_done_set(job_name: str, now_tw: datetime, status: str) -> None:
+    try:
+        import state
+        state.kv_set(_done_key(job_name, now_tw), status, ttl_seconds=DONE_KV_TTL_SECONDS)
+    except BaseException as e:
+        logger.warning("scheduler kv write failed for %s: %s", job_name, type(e).__name__)
+
+
+def _alert(job_name: str, attempts: int, exc: BaseException, give_up: bool = False) -> None:
     # 只帶 job 名稱、次數、例外類別：例外字串可能含 URL 或金鑰
-    msg = (
-        f"排程工作 {job_name} 執行失敗（第 {attempts}/{MAX_ATTEMPTS} 次，"
-        f"{type(exc).__name__}）"
-    )
+    if give_up:
+        msg = (
+            f"今天的 {job_name} 試了 {attempts} 次仍未送出，今天不再重試"
+            f"（最後一次 {type(exc).__name__}）"
+        )
+    else:
+        msg = (
+            f"排程工作 {job_name} 執行失敗（第 {attempts}/{MAX_ATTEMPTS} 次，"
+            f"{type(exc).__name__}）"
+        )
     try:
         from utils import send_telegram_alert
         send_telegram_alert(msg)
@@ -187,17 +222,23 @@ def _execute(job: Job, now_tw: datetime, source: str) -> str:
     duration = time.perf_counter() - t0
 
     alert_attempts = None
+    give_up = False
     with _state_lock:
         st = _day_state(now_tw)
         if status == "failed":
             n = st["attempts"].get(job.name, 0) + 1
             st["attempts"][job.name] = n
             st["last_attempt"][job.name] = now_tw
-            if job.name not in st["alerted"]:
-                st["alerted"].add(job.name)
+            # 每個 job 每天最多兩則：第一次失敗、最後放棄
+            kind = "give_up" if n >= MAX_ATTEMPTS else "first"
+            if (job.name, kind) not in st["alerted"]:
+                st["alerted"].add((job.name, kind))
                 alert_attempts = n
+                give_up = kind == "give_up"
         else:
             st["done"][job.name] = status
+    if status != "failed":
+        _kv_done_set(job.name, now_tw, status)
 
     if exc is not None:
         logger.info(
@@ -210,7 +251,7 @@ def _execute(job: Job, now_tw: datetime, source: str) -> str:
             job.name, source, status, duration,
         )
     if alert_attempts is not None and exc is not None:
-        _alert(job.name, alert_attempts, exc)
+        _alert(job.name, alert_attempts, exc, give_up=give_up)
     return status
 
 

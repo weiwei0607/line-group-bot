@@ -1,5 +1,5 @@
 """
-十日目標提醒 — 由 GitHub Actions 每天 21:00 (Asia/Taipei) 執行
+十日目標提醒 — 每天 21:00 之後 (Asia/Taipei) 由 scheduler_core 的 tick 觸發；也可用 workflow 手動補跑
 邏輯：
   每天：催促今天還沒打卡的人
   第 5 天：中期進度提醒

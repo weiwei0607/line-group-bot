@@ -19,7 +19,8 @@ jobs:
         run: |
           if [ -z "$RENDER_APP_URL" ]; then echo "RENDER_APP_URL secret not set"; exit 1; fi
           # 休眠中喚醒要 30-60 秒，所以 timeout 給長一點；失敗會在 log 留下 HTTP 狀態
-          curl -sS --max-time 90 --retry 2 --retry-delay 5 -o /dev/null \
+          # 用 -s 不加 -S：連線失敗時 curl 的錯誤訊息會帶主機名，這個 repo 的 log 是公開的
+          curl -s --max-time 90 --retry 2 --retry-delay 5 -o /dev/null \
             -w "ping status=%{http_code} time=%{time_total}s\n" "$RENDER_APP_URL/ping" \
             || echo "ping failed (non-fatal)"
       - name: Cron tick
@@ -32,7 +33,7 @@ jobs:
             echo "tick skipped (RENDER_APP_URL or CRON_SECRET not set)"
             exit 0
           fi
-          curl -sS --max-time 90 -o /dev/null \
+          curl -s --max-time 90 -o /dev/null \
             -H "Authorization: Bearer $CRON_SECRET" \
             -w "tick status=%{http_code}\n" "$RENDER_APP_URL/cron/tick" \
             || echo "tick failed (non-fatal)"

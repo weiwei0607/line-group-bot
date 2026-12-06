@@ -47,11 +47,11 @@ jobs:
           CRON_SECRET: ${{ secrets.CRON_SECRET }}
         run: |
           if [ -z "$RENDER_APP_URL" ]; then echo "RENDER_APP_URL secret not set"; exit 1; fi
-          curl -sS --max-time 90 --retry 2 --retry-delay 5 -o /dev/null \
+          curl -s --max-time 90 --retry 2 --retry-delay 5 -o /dev/null \
             -w "ping status=%{http_code}\n" "$RENDER_APP_URL/ping" \
             || echo "ping failed (non-fatal)"
           if [ -n "$CRON_SECRET" ]; then
-            curl -sS --max-time 120 -o /dev/null \
+            curl -s --max-time 120 -o /dev/null \
               -H "Authorization: Bearer $CRON_SECRET" \
               -w "tick status=%{http_code}\n" "$RENDER_APP_URL/cron/tick" \
               || echo "tick failed (non-fatal)"
