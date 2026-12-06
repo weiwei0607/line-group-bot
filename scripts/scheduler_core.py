@@ -215,7 +215,12 @@ def _execute(job: Job, now_tw: datetime, source: str) -> str:
 
 
 def run_due(now: datetime | None = None, source: str = "tick") -> dict[str, str]:
-    """執行所有到期且今天未完成的工作。拿不到全域鎖時立即回傳全部 "busy"。"""
+    """執行所有到期且今天未完成的工作。拿不到全域鎖時立即回傳全部 "busy"。
+
+    DISABLE_TICK_SCHEDULER=1 時一律不執行（回傳全部 "disabled"）；
+    要手動跑單一工作請用該工作的 workflow_dispatch。"""
+    if not enabled():
+        return {j.name: "disabled" for j in JOBS}
     if not _run_lock.acquire(blocking=False):
         return {j.name: "busy" for j in JOBS}
     try:

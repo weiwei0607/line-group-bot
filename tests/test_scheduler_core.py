@@ -405,3 +405,12 @@ def test_log_line_per_run(monkeypatch, caplog):
     lines = [r.getMessage() for r in caplog.records if "job=goal_reminder" in r.getMessage()]
     assert len(lines) == 1
     assert "source=cron_http" in lines[0] and "status=ran" in lines[0] and "duration=" in lines[0]
+
+
+def test_run_due_disabled_runs_nothing(monkeypatch):
+    calls = make_runners(monkeypatch)
+    monkeypatch.setenv("DISABLE_TICK_SCHEDULER", "1")
+    out = sc.run_due(tw(2026, 12, 8, 21, 0), source="http")
+    assert set(out.values()) == {"disabled"}
+    for m in calls.values():
+        m.assert_not_called()

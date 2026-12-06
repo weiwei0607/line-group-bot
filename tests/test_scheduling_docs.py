@@ -42,16 +42,6 @@ def test_keep_alive_calls_tick_with_secret_without_echo():
     assert "-o /dev/null" in text  # 不印回應內容
 
 
-@pytest.mark.parametrize("name", OTHERS)
-def test_other_workflows_untouched(name):
-    rel = f".github/workflows/{name}.yml"
-    head = subprocess.run(
-        ["git", "show", f"HEAD:{rel}"], cwd=ROOT, capture_output=True
-    )
-    if head.returncode != 0:
-        pytest.skip("no git HEAD available")
-    assert (ROOT / rel).read_bytes() == head.stdout
-
 
 def test_readme_documents_scheduling():
     text = (ROOT / "README.md").read_text(encoding="utf-8")

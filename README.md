@@ -247,7 +247,8 @@ GitHub Actions 的 cron 不準：實測一天只跑幾次，有時整週不跑�
 ### 手動補跑
 - 到 GitHub 的 Actions 頁面，選該工作的 workflow，按 Run workflow（`workflow_dispatch`）。
 - 當天已經跑過的話，會顯示 already，不會重發。
-- 要強制重跑才設 `FORCE_RUN=1`（目前只確認 `daily_summary.py` 支援）。
+- 週末覆盤、語言小測驗、語言作業只在指定的星期執行；用 Run workflow 手動觸發時會自動帶 `FORCE_RUN=1` 略過星期檢查，但當天已經發過還是不會重發。
+- `daily_summary.py` 的 `FORCE_RUN=1` 不同：連「今天已發過」也會略過。
 
 ---
 
