@@ -12,12 +12,12 @@
 | --- | --- | --- |
 | 🎯 **目標打卡** | `設目標：讀書`、`打卡` | 記錄與追蹤週期性目標進度 |
 | 📌 **待辦提醒** | `提醒我 明天 買菜` | 自然語言定時提醒與待辦管理 |
-| 🎲 **趣味互動** | `抽籤 A / B`、`今日運勢` | 決策工具、抽籤與星座運勢推送 |
+| 🎲 **趣味互動** | `抽籤 A / B`、`今日運勢` | 決策工具、抽籤與星座運勢 |
 | 🤖 **AI 助理** | `@小棉襖 [問題]`、`翻 日文` | Gemini 智能問答、多語言翻譯與改寫 |
 | 🎵 **媒體娛樂** | `找歌 [歌名]`、`新聞` | 搜尋 YouTube 影片、音樂與即時新聞 |
 | 🌐 **實用工具** | `台北天氣`、`匯率` | 即時天氣預報、匯率換算與計算機 |
 | 🔊 **AI 語音** | `說 [文字]` | AI 語音朗讀 (TTS) |
-| 🇯🇵 **日文學習** | `查日文 [單字]` | N5 單字推播、漢字解析與翻譯 |
+| 🇯🇵 **日文學習** | `查日文 [單字]` | N5 單字、漢字解析與翻譯 |
 
 ---
 
@@ -38,10 +38,18 @@
 | `提醒我 明天 要做XXX` | 定時提醒（支援自然語言日期） |
 | `待辦 / 完成待辦 XXX` | 管理待辦事項 |
 
+### 💬 私訊小棉襖
+- 只有 `ALLOWED_USER_IDS` 列出的人能私訊，沒設就不回私訊（`LINE_GROUP_ID` 也沒設時不檢查來源，正式環境兩個都要設）。
+- 私訊要的結果（找影片、改寫、週總結等）回到私訊，不會推到家庭群組。
+- 私訊的內容不會寫進群組的聊天記錄與對話記憶，也不算「群組有人說話」。
+- 記事、連結、打卡、待辦這些共用資料不受影響，私訊使用一樣會寫進去。
+- 私訊設的提醒照樣儲存，到時會發在家庭群組。回覆會多一行說明。
+- 不想公開就傳 `完成待辦 [提醒內容]` 移除。
+
 ### 🎲 趣味互動
 | 指令 | 說明 |
 |------|------|
-| `今日運勢 / 今日天蠍` | 星座運勢（綁定後自動推送） |
+| `今日運勢 / 今日天蠍` | 星座運勢（要問才會回，不會自動推送） |
 | `誰請客 / 抽籤 A / B` | 群組決策工具 |
 | `配對 A B / 配對星座 天蠍 金牛` | 人際/星座配對 |
 | `搖骰子 / 猜拳 剪刀` | 小遊戲 |
@@ -87,7 +95,7 @@
 |------|------|
 | `XXX日文怎麼說` | 中日翻譯 |
 | `查日文 [單字]` | 單字查詢 |
-| `今日日文單字` | 每日自動推送 N5 單字 |
+| `今日日文單字` | 隨機一個 N5 單字（要問才會回，不會自動推送；`line_group.yml` 只剩手動觸發） |
 | `漢字 [字]` | 漢字解析 |
 
 ---
@@ -102,7 +110,7 @@ LINE Webhook → Render (Flask + Gunicorn, workers=1)
 ┌─────────────┬─────────────┬─────────────┬─────────────┐
 │ 指令分發器   │   AI 模組    │  外部 API   │   狀態管理  │
 │ commands.py  │  api_helpers │ weather.py  │   state.py  │
-│              │  gemini.py   │  tts_store  │             │
+│              │              │  tts_store  │             │
 └─────────────┴─────────────┴─────────────┴─────────────┘
     ↓
 SQLite (bot_state.db + tts_store.db)
@@ -134,6 +142,8 @@ SQLite (bot_state.db + tts_store.db)
 
 **學習**：LINE Messaging API 的 `push` 與 `reply` 雖然文件上支援相同訊息類型，實際行為存在差異。診斷過程中建立的測試端點與 Telegram alert 通道是定位問題的關鍵。
 
+註：`/test-*` 與 `/metrics` 現在要帶 `DEBUG_ENDPOINT_KEY` 才能用（見部署方式）。
+
 ### 2. 非同步架構避免 Webhook 超時
 **問題**：AI 生成、語音合成、外部 API 呼叫耗時 2-10 秒，超過 LINE webhook 3 秒 timeout。
 
@@ -151,12 +161,20 @@ SQLite (bot_state.db + tts_store.db)
 - 台灣城市走 Open-Meteo（免費），海外城市 fallback 到 wttr.in
 
 ### 4. SQLite 並行安全
-**問題**：Gunicorn workers=1 + 背景 thread 共享同一 SQLite 連線，可能發生并发寫入衝突。
+**問題**：Gunicorn workers=1 + 背景 thread 同時讀寫 SQLite，可能發生並發寫入衝突。
 
 **解法**：
-- 啟用 SQLite WAL (Write-Ahead Logging) 模式
-- 所有 DB 操作透過 `get_db()` 取得獨立連線
+- 啟用 SQLite WAL (Write-Ahead Logging) 模式，並設 busy_timeout
+- 每次 DB 操作各自開新連線（`state._conn()`、`tts_store._conn()`），不跨 thread 共用
 - 背景任務使用獨立 thread，避免阻塞 webhook 主線程
+
+### 5. 推播不重複、告警不外流
+**問題**：推播逾時後重試，LINE 可能已經收到第一次，群組就會出現兩則一樣的訊息；錯誤訊息原樣發到 Telegram，可能把網址上的金鑰一起帶出去。
+
+**解法**：
+- 每次推播帶 `X-Line-Retry-Key`，重試沿用同一把。第一次其實已送達（只是逾時）時，LINE 不會再發第二則。
+- 發到 Telegram 的告警先遮罩：網址 query、密碼、API key、Bearer 權杖、常見金鑰前綴。
+- 推播失敗的 log 與告警裡，使用者 id 只留類型與末 4 碼。
 
 ---
 
@@ -172,6 +190,8 @@ SQLite (bot_state.db + tts_store.db)
 | `GROQ_API_KEY` | Groq API key（AI 回覆的第一順位；沒設就全部落到 Gemini） | ✅ |
 | `GEMINI_API_KEY` | Google Gemini API key（Groq 失敗時的備援；語音轉文字、每週測驗／作業直接用它） | ✅ |
 | `RENDER_EXTERNAL_URL` | Render 部署網址（Render 會自動帶入，不用自己設） | ✅ |
+| `ALLOWED_USER_IDS` | 可以私訊 bot 的 userId（逗號分隔）；沒設＝不回私訊 | ❌ |
+| `DEBUG_ENDPOINT_KEY` | `/test-*`、`/metrics` 除錯端點的密鑰；沒設＝整組關閉（回 404） | ❌ |
 | `CRON_SECRET` | `/daily_push`（早安推播）與 `/cron/tick`（排程 tick）的 Bearer 密鑰；沒設 `/daily_push` 回 403、`/cron/tick` 回 404 | ❌ |
 | `DISABLE_TICK_SCHEDULER` | 設 `1` 關閉 tick 排程 | ❌ |
 | `ENABLE_INPROCESS_SCHEDULER` | 設 `1` 多開行程內排程：多一個 tick 來源，**同時會開啟另外三個群組推播**（08:00 早安、週日 21:00 積分與回顧、22:00 十日週期結束）。一般不用開 | ❌ |
@@ -187,6 +207,12 @@ SQLite (bot_state.db + tts_store.db)
 3. 設定上述環境變數
 4. 在 LINE Developers Console 設定 Webhook URL：`https://<your-app>.onrender.com/callback`
 5. 機器人加入群組後即可使用
+
+### 健康檢查與除錯端點
+- `/` 和 `/health` 會實際對本機資料庫跑一次查詢。正常回 200 `{"status":"ok"}`，資料庫壞了回 503 `{"status":"degraded"}`。
+- Render 如果有設健康檢查路徑（Health Check Path）指到這兩個，資料庫壞掉時會被判定不健康。要單純保活或當 pinger 目標，用 `/ping`（回應只有 ok，不查資料庫；它會順便觸發排程檢查）。
+- 除錯端點（`/test-tts`、`/test-push-audio`、`/test-ffmpeg`、`/metrics`）要帶 `DEBUG_ENDPOINT_KEY`：header `Authorization: Bearer <DEBUG_ENDPOINT_KEY>`，或網址 `?key=<DEBUG_ENDPOINT_KEY>`。沒設或對不上都回 404。
+- 網址帶 key 可能留在代理或存取紀錄裡，建議用 header。
 
 ---
 

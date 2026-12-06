@@ -1064,14 +1064,38 @@ def _extract_city(text: str) -> str | None:
     wx = _PLACE_WX_RE.search(rest)
     found = [(rest.find(c), c) for c in _TW_LITERAL_PLACES
              if c in rest and (not wx or rest.find(c) < wx.start())]
+    # 後來補的縣市（彰化、雲林、臺X）：只在句子裡只點名一個地方時才用，
+    # 兩個地方以上照舊（舊表有就用舊表，沒有就照原本的路走）。
+    extra = [(m.start(), _TW_EXTRA_PLACES[m.group(1) or m.group(2)])
+             for m in _TW_EXTRA_RE.finditer(rest)
+             if not wx or m.start() < wx.start()]
+    # 算「幾個地方」時不看前面的字、也不管在不在天氣字眼後面
+    # （「臺中跟臺南」「彰化明天會下雨嗎雲林呢」都算兩個）
+    named = {c for c in _TW_LITERAL_PLACES if c in rest} | \
+            {_TW_EXTRA_PLACES[k] for k in _TW_EXTRA_PLACES if k in rest}
+    if extra and len(named) == 1:
+        place = min(found + extra)[1]
+        # 有「天氣」時原本就照字面查；照字面查的不是同一個地方（「彰化跟斗六天氣」）就照舊
+        literal = _free_text_place(rest)
+        if literal is None or _TW_EXTRA_PLACES.get(literal, literal) == place:
+            return place
     if found:
         return min(found)[1]
     return _free_text_place(rest)
 
 
 # 不在 TW_CITIES 的台灣地名，照字面查（跟「墾丁天氣」走同一條 geocoding 路）。
-# 只收既有測試已經用「XX天氣」驗過照字面查的；彰化另有既有測試要它維持台北，沒加。
 _TW_LITERAL_PLACES = ("墾丁", "屏東", "澎湖", "金門", "苗栗", "南投")
+# 彰化、雲林跟上面一樣照字面查（「明天彰化天氣」本來就這樣查）；臺X 換成 TW_CITIES 的寫法。
+# 連江沒收：福建也有連江縣，geocoder 查不準。
+# 臺常是前一個詞的字（「露臺東西」「窗臺中間」「站臺北邊」），所以臺X 只在句首、
+# 非中文字後面（日期詞已換成空白），或「去到在住回從來往」後面才算地名。
+# 「彰化銀行」到處都有分行，不算彰化。
+_TW_EXTRA_PLACES = {"彰化": "彰化", "雲林": "雲林",
+                    "臺北": "台北", "臺中": "台中", "臺南": "台南", "臺東": "台東"}
+_TW_EXTRA_RE = re.compile(
+    r"(?:^|(?<=[^一-鿿])|(?<=[去到在住回從來往]))(臺北|臺中|臺南|臺東)"
+    r"|(彰化|雲林)(?!銀行)")
 _PLACE_WX_RE = re.compile(r"天氣|雨|傘|氣溫|溫度|冷|熱|晴|陰|風|雪")
 
 
