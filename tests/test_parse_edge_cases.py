@@ -226,5 +226,20 @@ class ReminderTests(unittest.TestCase):
         self.assertEqual(add.call_args[0][:3], ("太后", "2026-12-10", "買菜"))
 
 
+
+class UnspacedReminderRoutingTests(RoutingBase):
+    """整條路徑：成員名＋日期才進提醒，其餘不出聲。"""
+
+    def test_member_plus_date_reaches_reminder(self):
+        for text in ("提醒太后明天買菜", "提醒毛毛下週二帶便當"):
+            self.sent.clear()
+            self.assertEqual(self.run_text(text), ["<提醒>"], text)
+
+    def test_chat_stays_silent(self):
+        for text in ("提醒大家明天要帶傘", "提醒一下明天要帶傘", "提醒媽媽明天回診", "提醒太后吃藥"):
+            self.sent.clear()
+            self.assertNotIn("<提醒>", self.run_text(text), text)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -36,7 +36,7 @@ from handlers.goals import (
     handle_cycle_progress, handle_today_checkins, handle_last_cycle,
     handle_suggest_goals,
 )
-from handlers.todos import handle_add_todo, handle_view_todos, handle_complete_todo
+from handlers.todos import handle_add_todo, handle_view_todos, handle_complete_todo, is_unspaced_reminder
 from handlers.quick_replies import (
     handle_leave, handle_overtime, handle_tired,
     handle_food, handle_travel, handle_japanese_question,
@@ -751,7 +751,8 @@ def handle_message(event):
 
     # ── 趣味功能（fallback for partial matches not caught by dispatch）──
     # ── 待辦 ──
-    elif re.match(r'^提醒(我|\s)', text):
+    # 「提醒太后明天買菜」：沒空白時只認「成員名＋日期／時段」，其他照舊當聊天
+    elif re.match(r'^提醒(我|\s)', text) or is_unspaced_reminder(text):
         reply_text = handle_add_todo(member_label, text)
 
 
