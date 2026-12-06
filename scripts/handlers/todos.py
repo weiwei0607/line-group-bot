@@ -186,7 +186,7 @@ def _extract_reminder(text: str) -> tuple | None:
     return r[:3] if r else None
 
 
-def handle_add_todo(member: str, text: str) -> str:
+def handle_add_todo(member: str, text: str, private: bool = False) -> str:
     parsed = _extract_reminder_ex(text)
     if not parsed:
         return f"格式：提醒 [人名] [日期] [事項]\n或：提醒我 明天 要做XXX\n日期{_DATE_HINT}"
@@ -214,7 +214,12 @@ def handle_add_todo(member: str, text: str) -> str:
         return "記錄失敗，等一下再試 😢"
     date_display = date_str[5:].replace("-", "/")
     by_str = f"（{member} 幫你記的）" if target != member and member else ""
-    return f"✅ 已幫 {target} 記下！\n📅 {date_display}：{content}{by_str}\n前一天晚上和當天都會提醒 🔔"
+    reply = f"✅ 已幫 {target} 記下！\n📅 {date_display}：{content}{by_str}\n前一天晚上和當天都會提醒 🔔"
+    if private:
+        # 提醒一律推到家庭群組（待辦表沒有來源欄位）：私訊記的要讓本人當下就知道會公開
+        first_line = content.strip().split("\n")[0].strip()
+        reply += f"\n⚠️ 提醒會發在家庭群組，大家都看得到；不想公開請傳「完成待辦 {first_line}」移除"
+    return reply
 
 
 def handle_view_todos() -> str:

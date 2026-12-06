@@ -155,6 +155,13 @@ def _telegram_alert(msg: str):
         pass
 
 
+def _short_to(to: str) -> str:
+    """log／告警裡的收件者：群組 id 照舊印前 20 字（方便搜 log），user id 只留類型字母和末 4 碼"""
+    if to.startswith("U"):
+        return "U…" + to[-4:]
+    return to[:20] + "..."
+
+
 def push_messages(to: str, messages: list):
     if not to or not messages:
         return
@@ -182,7 +189,7 @@ def push_messages(to: str, messages: list):
             logger.warning("[LINE_PUSH] 409 on retry %s, first attempt was accepted", attempts[0])
             _record_sent(resp, messages, to if to.startswith("C") else None)
         elif resp is not None and resp.status_code not in (200, 201):
-            short_to = to[:20] + "..."
+            short_to = _short_to(to)
             msg = f"[LINE_PUSH] status={resp.status_code} to={short_to}"
             logger.warning(msg)
             print(msg)
@@ -191,7 +198,7 @@ def push_messages(to: str, messages: list):
             elif resp.status_code >= 500:
                 _telegram_alert(f"⚠️ LINE API 伺服器錯誤（{resp.status_code}）\nto={short_to}")
         else:
-            short_to = to[:20] + "..."
+            short_to = _short_to(to)
             logger.info("[LINE_PUSH] start to=%s len=%d", short_to, len(str(messages)))
             _record_sent(resp, messages, to if to.startswith("C") else None)
     except Exception as exc:

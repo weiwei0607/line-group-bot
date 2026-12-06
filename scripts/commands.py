@@ -519,19 +519,25 @@ def handle_message(event):
             reply(reply_token, disp_text)
         return
 
+    # 聊天記錄、對話記憶、最後活動時間都是群組共用（週回顧、每日總結、@ 對話的上下文、沉默偵測），
+    # 1:1 私訊不寫進去，否則私下講的話會出現在群組
+    in_group = bool(group_id)
+
     # Update last activity + log message in background
-    threading.Thread(target=update_last_activity, daemon=True).start()
+    if in_group:
+        threading.Thread(target=update_last_activity, daemon=True).start()
 
     reply_text = None
     reply_image_url = None
     was_conversation = False
 
     member_label = get_member_label(group_id, user_id)
-    _remember(member_label, text)
-    if _should_log(text):
-        threading.Thread(
-            target=_log_and_compact, args=(member_label, text), daemon=True
-        ).start()
+    if in_group:
+        _remember(member_label, text)
+        if _should_log(text):
+            threading.Thread(
+                target=_log_and_compact, args=(member_label, text), daemon=True
+            ).start()
 
     # ── 記事本 & 連結庫 ──
     if handle_notebook_command(reply_token, text, member_label, reply):
@@ -811,7 +817,7 @@ def handle_message(event):
     # ── 待辦 ──
     # 「提醒太后明天買菜」：沒空白時只認「成員名＋日期／時段」，其他照舊當聊天
     elif re.match(r'^提醒(我|\s)', text) or is_unspaced_reminder(text):
-        reply_text = handle_add_todo(member_label, text)
+        reply_text = handle_add_todo(member_label, text, private=not in_group)
 
 
     elif re.match(r'^完成待辦', text):
