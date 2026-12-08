@@ -232,6 +232,11 @@ def daily_push():
     if not cron_secret or not token or token != cron_secret:
         abort(403)
 
+    # 12/8：外部排程疑似用 UTC 07:50 呼叫（=台灣 15:50），下午收到早安。只在台灣 05:00–11:59 送。
+    if not 5 <= datetime.now(TW_TZ).hour < 12:
+        logger.warning("daily_push skipped: outside morning window (%s)", datetime.now(TW_TZ).isoformat())
+        return "skipped: not morning in Asia/Taipei", 200
+
     from weather import send_morning_greeting
     try:
         send_morning_greeting()

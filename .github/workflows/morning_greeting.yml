@@ -1,0 +1,28 @@
+name: 早安問候
+
+on:
+  # 12/8 改由這裡送早安：台灣 07:50（UTC 前一天 23:50）。/daily_push 另加了只在早上送的保護。
+  schedule:
+    - cron: '50 23 * * *'
+  workflow_dispatch:
+
+jobs:
+  greet:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -r requirements.txt
+      - name: Run morning greeting
+        working-directory: scripts
+        env:
+          LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+          LINE_GROUP_ID: ${{ secrets.LINE_GROUP_ID }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
+          GOAL_SHEET_ID: ${{ secrets.GOAL_SHEET_ID }}
+        run: python -c "from weather import send_morning_greeting; send_morning_greeting()"
