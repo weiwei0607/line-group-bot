@@ -1373,10 +1373,10 @@ def _keep_newest(lines, room):
 def _build_mention_prompt(text, member, quoted, recent_chat, group_mems, personal_mems):
     """組 @小棉襖 的 prompt。「今天」、引用句、使用者這句一定保留；
     脈絡放不下時依序留：最近原文 → 摘要 → 個人記憶 → 群組記憶，各自從最舊的丟。"""
-    from utils import today_line
+    from utils import now_line
     # Gemini fallback 會把 system prompt 接在前面一起算長度
     budget = _MENTION_PROMPT_MAX - len(_MENTION_SYSTEM) - 2
-    head = f"【今天】{today_line()}\n\n"
+    head = f"【今天】{now_line()}\n\n"
     who = f"傳訊息的是 {member}，" if member else ""
     quote_fmt = "使用者在回覆你之前說的這句：「{}」\n"
     ask_fmt = "他說：「{}」\n請結合上面的對話脈絡回應。"

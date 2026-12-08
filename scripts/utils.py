@@ -45,6 +45,14 @@ def today_line(now: _datetime | None = None) -> str:
     return f"{now.year}年{now.month}月{now.day}日 星期{_WEEKDAYS[now.weekday()]}（台北時間）"
 
 
+def now_line(now: _datetime | None = None) -> str:
+    """給 prompt 用的『現在時間＋時段』一行（台北時區），避免下午還說早安。"""
+    now = now or taipei_now()
+    h = now.hour
+    part = "凌晨" if h < 5 else "早上" if h < 11 else "中午" if h < 13 else "下午" if h < 18 else "晚上"
+    return f"{today_line(now)} {now:%H:%M}，現在是{part}（打招呼要符合這個時段）"
+
+
 _alert_lock = _threading.Lock()
 _alert_last: dict = {}
 ALERT_COOLDOWN = 30 * 60

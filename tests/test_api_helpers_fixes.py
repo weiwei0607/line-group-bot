@@ -90,7 +90,7 @@ class MentionBudgetTests(unittest.TestCase):
 
     def test_small_context_prompt_unchanged(self):
         prompt = self._run("聊聊", "【摘要】x", [("2026-11-20", "g")], [("2026-11-21", "p")], quoted="q")
-        today = utils.today_line()
+        today = utils.now_line()
         self.assertEqual(
             prompt,
             f"【今天】{today}\n\n【摘要】x\n\n"
