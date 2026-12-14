@@ -46,12 +46,9 @@ class MentionBudgetTests(unittest.TestCase):
         return recent, gm, pm
 
     def _run(self, text, recent="", gm=(), pm=(), quoted=None, member="毛毛"):
-        with mock.patch.object(api_helpers, "get_memories", return_value=list(gm)), \
-                mock.patch.object(api_helpers, "get_personal_memories", return_value=list(pm)), \
-                mock.patch.object(api_helpers, "build_memory_context", return_value=recent), \
-                mock.patch.object(api_helpers, "call_ai", return_value="好喔") as ai:
-            api_helpers.handle_mention(text, member=member, quoted=quoted)
-        return ai.call_args.args[0]
+        # 12/14 起 handle_mention 不再讀「記憶」「個人記憶」分頁（她選 (b)）；
+        # 組 prompt 的裁切邏輯仍支援這兩段，直接測 _build_mention_prompt。
+        return api_helpers._build_mention_prompt(text, member, quoted, recent, list(gm), list(pm))
 
     def _survives_sanitize(self, prompt):
         """Groq 路徑直接送 prompt；Gemini fallback 會先把 system 接在前面。兩條都不能被截。"""

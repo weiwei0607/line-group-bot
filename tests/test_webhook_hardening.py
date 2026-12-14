@@ -268,7 +268,7 @@ class SignatureTests(_Base):
     def test_daily_push_token_check(self):
         import weather
         with mock.patch.dict(os.environ, {"CRON_SECRET": "s3"}), \
-                mock.patch.object(weather, "send_morning_greeting") as greet:
+                mock.patch.object(weather, "run_morning_greeting", return_value="sent") as greet:
             self.assertEqual(self.c.post("/daily_push").status_code, 403)
             self.assertEqual(self.c.post("/daily_push", headers={"Authorization": "Bearer nope"}).status_code, 403)
             greet.assert_not_called()

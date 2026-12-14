@@ -746,6 +746,11 @@ def build_summary_text(cycle_id=None) -> str:
 
 # ─── Group memory ────────────────────────────────────────
 
+def _is_bot_row(row) -> bool:
+    """聊天記錄 D 欄＝bot 的是小棉襖自己的回覆；每日總結、週回顧只看人說的話。舊列沒有 D＝人。"""
+    return len(row) > 3 and str(row[3]).strip().lower() == "bot"
+
+
 def log_chat_message(member, message) -> None:
     """Log a group message to 聊天記錄 tab (call in background thread)."""
     if not GOAL_SHEET_ID:
@@ -769,11 +774,11 @@ def get_today_chat_logs(strict: bool = False) -> list:
         return []
     try:
         token = _get_token()
-        rows = _sheets_get(token, "聊天記錄!A:C")
+        rows = _sheets_get(token, "聊天記錄!A:D")
         today = _now().strftime("%Y-%m-%d")
         result = []
         for row in rows[1:]:
-            if len(row) >= 3 and _same_day(row[0], today):
+            if len(row) >= 3 and not _is_bot_row(row) and _same_day(row[0], today):
                 result.append((row[1], row[2]))
         return result[-200:]  # cap at 200 messages
     except Exception as exc:
@@ -805,10 +810,25 @@ def get_memories(days=5) -> list:
     try:
         token = _get_token()
         rows = _sheets_get(token, "記憶!A:B")
-        data = [(r[0], r[1]) for r in rows[1:] if len(r) >= 2]
-        return data[-days:]
+        return _recent_dated([(r[0], r[1]) for r in rows[1:] if len(r) >= 2], days)
     except Exception:
         return []
+
+
+def _recent_dated(pairs, days, now=None) -> list:
+    """[(日期儲存格, 內容)] → 只留最近 days 個台北日（含今天）的，日期統一成 YYYY-MM-DD，依日期排序。
+    原本是「最後 N 列」：每日總結停掉之後，最後 14 列可能是幾個月前的，
+    LLM 會把舊近況當成現在講（12/14 診斷）。日期認不得的列直接不給。"""
+    now = now or _now()
+    cutoff = (now - timedelta(days=days - 1)).strftime("%Y-%m-%d")
+    today = now.strftime("%Y-%m-%d")
+    out = []
+    for cell, content in pairs:
+        d = _cell_date(cell)
+        if d and cutoff <= d <= today and str(content).strip():
+            out.append((d, content))
+    out.sort(key=lambda x: x[0])
+    return out
 
 
 # ─── Personal memory ──────────────────────────────────────
@@ -840,7 +860,7 @@ def get_personal_memories(member, days=14) -> list:
         rows = _sheets_get(token, "個人記憶!A:C")
         data = [(r[0], r[2]) for r in rows[1:]
                 if len(r) >= 3 and r[1] == member]
-        return data[-days:]
+        return _recent_dated(data, days)
     except Exception:
         return []
 
@@ -1070,7 +1090,7 @@ def get_week_chat_logs() -> list:
         return []
     try:
         token = _get_token()
-        rows = _sheets_get(token, "聊天記錄!A:C")
+        rows = _sheets_get(token, "聊天記錄!A:D")
         # 最近 7 個台北日（含今天）；週日跑週回顧時正好是週一到週日，與積分週一致。
         # 原本用 now-7 天且比字串，會多算到第 8 天，顯示格式不同時（2026/12/6）還會把舊資料全收進來
         now = _now()
@@ -1078,7 +1098,7 @@ def get_week_chat_logs() -> list:
         cutoff = (now - timedelta(days=6)).strftime("%Y-%m-%d")
         result = []
         for row in rows[1:]:
-            if len(row) < 3:
+            if len(row) < 3 or _is_bot_row(row):
                 continue
             day = _cell_date(row[0])
             if day is not None and cutoff <= day <= today:

@@ -1119,7 +1119,12 @@ _MENTION_SYSTEM = (
     "上映日期這類有標準答案的事，你不知道就說不知道，絕對不要編。"
     "可以請對方改用「新聞」「匯率」「金價」「天氣」指令。\n"
     "2. 今天的日期以下方【今天】為準；沒有給你節日就是沒有節日，不准自己補、不准猜。\n"
-    "3. 【記憶】與【聊天記錄】只是參考；不確定的細節不要當成事實講，更不要為了接話而編造。"
+    "3. 【記憶】與【聊天記錄】只是參考；不確定的細節不要當成事實講，更不要為了接話而編造。\n"
+    "4. 聊天記錄每行前面的 [月/日 時:分] 是那句話的台北時間。跟【今天】不同天的話是舊的，"
+    "不要當成剛剛發生；裡面說的「明天、等一下」是相對那句話的時間，不是現在。\n"
+    "5. 先回答最後「他說」的那一句；脈絡只在跟這句有關時才用，不要突然扯到不相關的舊話題。\n"
+    "6. 聊天記錄裡標「小棉襖（你）」的是你自己之前的回覆，接話要跟它一致；"
+    "較早的記錄沒有收你的回覆，不記得自己說過什麼就直說，不要假裝記得。"
 )
 
 _FIXED_LLM_ERROR = "剛剛連不上腦袋 😵 晚點再 @ 我一次吧"
@@ -1439,8 +1444,9 @@ def handle_mention(text, member=None, quoted=None):
     if guarded:
         return guarded
 
-    group_mems = get_memories(days=14)
-    personal_mems = get_personal_memories(member, days=14) if member else []
+    # 12/14 她選 (b)：「記憶」「個人記憶」分頁停更、內容會過期，不再放進 prompt；
+    # 近況改由「對話摘要」＋最近原文（含時間與小棉襖自己的回覆）提供。
+    group_mems, personal_mems = [], []
     recent_chat = build_memory_context()  # 摘要 + 最近原文，持久化在 Google Sheet
 
     prompt = _build_mention_prompt(text, member, quoted, recent_chat, group_mems, personal_mems)

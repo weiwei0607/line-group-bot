@@ -304,27 +304,33 @@ def health():
 
 @app.route("/version")
 def version():
-    return {"version": "mp3-fix-20250602"}
+    return {"version": "time-role-fix-20261214"}
 
 
 @app.route("/daily_push", methods=["POST"])
 def daily_push():
-    """手動觸發早安推播（要帶 CRON_SECRET）。
+    """早安推播（要帶 CRON_SECRET）。
 
-    注意：目前沒有任何 workflow 或排程會呼叫這個端點，路徑是底線的 /daily_push。
+    呼叫端：另一個 repo（weiwei-reminders）的 GitHub Actions「LINE Morning Push」，
+    排在 23:50 UTC，但 GitHub 常延遲好幾小時（12/12 20:29、12/13 18:19 才打進來），
+    所以這裡只在台北早上時段送、一天只送一次；時段外回 200 skipped，呼叫端不必重試。
     """
     cron_secret = os.environ.get("CRON_SECRET", "")
     token = request.headers.get("Authorization", "").replace("Bearer ", "").strip()
     if not _secret_eq(token, cron_secret):
         abort(403)
 
-    from weather import send_morning_greeting
+    import weather
+    import goal_tracker
     try:
-        send_morning_greeting()
+        result = weather.run_morning_greeting()
+    except goal_tracker.SheetsUnavailable as e:
+        logger.error("daily_push: marker unreadable, not sent: %s", e)
+        return "skipped: marker unreadable", 503
     except Exception as e:
-        logger.error("daily_push error: %s", e)
-        return str(e), 500
-    return "OK"
+        logger.error("daily_push error: %s", type(e).__name__)
+        return "error", 500
+    return result, 200
 
 
 def _debug_guard():
@@ -534,7 +540,8 @@ def _start_scheduler():
             if not cron_try_mark_done("morning_greeting"):
                 return
             try:
-                send_morning_greeting()
+                import weather
+                weather.run_morning_greeting()  # 時段與一天一次的保護跟 /daily_push 同一套
             except Exception as e:
                 send_telegram_alert(f"早安提醒失敗：{e}")
         scheduler.add_job(_safe_morning, CronTrigger(hour=8, minute=0, timezone=tz), misfire_grace_time=3600, max_instances=1, coalesce=True)

@@ -21,7 +21,8 @@ from goal_tracker import (
 
 from api_helpers import *
 from api_helpers import _should_log
-from memory_store import log_and_compact as _log_and_compact
+from memory_store import log_and_compact as _log_and_compact, log_bot_reply as _log_bot_reply
+from api_helpers import _FIXED_LLM_ERROR
 from linebot.v3.messaging import ReplyMessageRequest, TextMessage, ImageMessage, AudioMessage
 from horoscope import _ZODIAC, match_zodiac
 from state import translate_get, translate_delete, rate_limit_check, remove_bg_set
@@ -1079,6 +1080,9 @@ def handle_message(event):
             _logging.warning("conversation reply failed, falling back to push to group")
             from line_push import push_text
             push_text(group_id, reply_text)
+        # 小棉襖的對話回覆也進聊天記錄（D 欄＝bot），只限群組、只限 @ 對話；固定錯誤訊息不記
+        if was_conversation and in_group and reply_text != _FIXED_LLM_ERROR:
+            threading.Thread(target=_log_bot_reply, args=(reply_text,), daemon=True).start()
     elif reply_image_url:
         _ri(reply_token, reply_image_url)
 

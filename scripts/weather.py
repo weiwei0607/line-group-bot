@@ -890,10 +890,57 @@ def _fetch_birthdays_for_greeting(today_mmdd: str):
     return nicks
 
 
-def send_morning_greeting():
+# ─── 早安推播的時段與一天一次保護 ───────────────────────
+# 12/12 20:29、12/13 18:19 群組收到「早安／週末好」：外部的 GitHub Actions 排程
+# （weiwei-reminders 的 LINE Morning Push，cron 23:50 UTC＝台北 07:50）被 GitHub 延遲了
+# 好幾個小時才打 /daily_push，而 /daily_push 沒有任何時段檢查，晚上照樣送早安。
+MORNING_START_HOUR = 5    # 台北 05:00（含）
+MORNING_END_HOUR = 11     # 台北 11:00（不含）之後一律不送早安
+MORNING_MARKER_KEY = "morning_greeting_last_run"
+
+
+def _to_taipei(now=None):
+    if now is None:
+        return datetime.now(TW_TZ)
+    if now.tzinfo is None:
+        return now.replace(tzinfo=TW_TZ)
+    return now.astimezone(TW_TZ)
+
+
+def morning_window_ok(now=None) -> bool:
+    """現在（台北）是不是可以送早安的時段。"""
+    h = _to_taipei(now).hour
+    return MORNING_START_HOUR <= h < MORNING_END_HOUR
+
+
+def _day_part(h: int) -> str:
+    return "凌晨" if h < 5 else "早上" if h < 11 else "中午" if h < 13 else "下午" if h < 18 else "晚上"
+
+
+def run_morning_greeting(now=None) -> str:
+    """排程用的早安：只在台北早上時段送、而且一個台北日只送一次。
+    回傳 "sent" / "already" / "skipped"。標記讀不到時丟 goal_tracker.SheetsUnavailable（不送，寧可漏不重送）。"""
+    import goal_tracker
+    now = _to_taipei(now)
+    if not morning_window_ok(now):
+        logger.warning("morning greeting skipped: outside window (%s)", now.isoformat())
+        return "skipped"
+    today = now.strftime("%Y-%m-%d")
+    if goal_tracker.get_setting(MORNING_MARKER_KEY, strict=True) == today:
+        return "already"
+    send_morning_greeting(now)
+    if not goal_tracker.set_setting(MORNING_MARKER_KEY, today):
+        logger.error("morning greeting sent but marker not saved")
+        send_telegram_alert("早安已送出，但今天的標記存不進 Sheets，可能會重送")
+    return "sent"
+
+
+def send_morning_greeting(now=None):
+    """直接生成並推送（不檢查時段、不檢查今天送過沒）。排程請用 run_morning_greeting。
+    手動（!測試早安）在非早上時段呼叫時，改寫成符合當下時段的問候，不說早安。"""
     from festivals import get_festival
 
-    today = datetime.now(TW_TZ)
+    today = _to_taipei(now)
     weekdays = ["週一", "週二", "週三", "週四", "週五", "週六", "週日"]
     weekday = weekdays[today.weekday()]
     date_str = today.strftime(f"%-m月%-d日 {weekday}")
@@ -921,16 +968,24 @@ def send_morning_greeting():
             "上面沒有天氣資料，完全不要提到天氣、氣溫、下雨或帶傘，也不要猜。"
         )
 
+    is_morning = morning_window_ok(today)
+    part = _day_part(today.hour)
+    if is_morning:
+        greet_rule = "幫我寫一則給朋友群的早安問候，"
+    else:
+        greet_rule = (f"現在是{part} {today:%H:%M}，不是早上。幫我寫一則符合{part}時段的問候，"
+                      "不准說早安、不准說「美好的一天開始」或祝今天一整天的話，")
     msg = call_gemini(
         f"今天是{date_str}。{weather_info}\n"
         f"{holiday_str}{birthday_str}\n"
-        "幫我寫一則給朋友群的早安問候，"
+        f"{greet_rule}"
         "輕鬆活潑、120字以內、繁體中文，"
         f"{weather_rule}"
         "上面沒有寫節日就代表今天沒有節日，"
         "絕對不要自己補上任何節日、紀念日或提到節慶，也不要猜。"
         "結尾加一個 emoji。不要加大家好。"
-    ) or f"☀️ 早安！今天是{date_str}，{weather_info or '新的一天開始了'}！{birthday_str}"
+    ) or (f"☀️ 早安！今天是{date_str}，{weather_info or '新的一天開始了'}！{birthday_str}" if is_morning
+          else f"👋 {part}好！今天是{date_str}。{birthday_str}")
 
     push_to_group(msg)
     logger.info("Morning greeting sent at %s", today.strftime("%H:%M"))
