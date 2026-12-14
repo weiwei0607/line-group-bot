@@ -90,7 +90,8 @@ class AppendTests(unittest.TestCase):
                   mock.patch.object(ms.time, "sleep", self.sleeps.append),
                   mock.patch.object(utils, "send_telegram_alert", self.alerts.append),
                   mock.patch.object(ms, "compact_if_needed", lambda *a, **k: "skipped"),
-                  mock.patch.object(ms, "_now_str", lambda: "2026-11-29 10:00")):
+                  mock.patch.object(ms, "_now_str", lambda: "2026-11-29 10:00"),
+                  mock.patch.dict(ms._role_header, {"checked": True})):
             p.start()
         self.addCleanup(mock.patch.stopall)
         utils._alert_last.clear()
@@ -116,7 +117,8 @@ class AppendTests(unittest.TestCase):
         self.assertEqual(args[0], "POST")
         self.assertIn(":append", args[1])
         self.assertIn("valueInputOption=USER_ENTERED", args[1])
-        self.assertEqual(kw["json"]["values"], [["2026-11-29 10:00", "阿明", "'=1+1"]])
+        self.assertIn("A:D:append", args[1])
+        self.assertEqual(kw["json"]["values"], [["2026-11-29 10:00", "阿明", "'=1+1", "user"]])
         self.assertEqual(self.alerts, [])
 
     def test_429_retried_with_longer_waits_then_ok(self):

@@ -29,6 +29,12 @@ logger = logging.getLogger(__name__)
 
 SUMMARY_TAB = "對話摘要"
 LOG_TAB = "聊天記錄"
+# 聊天記錄 D 欄（12/14 她同意新增）：user＝群組成員、bot＝小棉襖自己的回覆。
+# 舊列沒有 D 值，一律當 user；舊列不改、不刪。
+ROLE_HEADER = "角色"
+ROLE_USER = "user"
+ROLE_BOT = "bot"
+BOT_MEMBER = "小棉襖"
 SCOPE = "main"  # 目前 bot 只服務一個群組；之後要多群組就改成 group_id
 
 THRESHOLD = int(os.environ.get("MEMORY_COMPACT_THRESHOLD", "30") or 30)
@@ -181,38 +187,68 @@ def reset_cache() -> None:
 def _fetch_rows(watermark: int, limit: int = MAX_TAIL_READ):
     """
     watermark 之後的原文，連同 Sheet 列號。
-    回傳 ([(row_no, member, message), ...], 實際讀到幾列)。
+    回傳 ([(row_no, member, message, time_cell, role), ...], 實際讀到幾列)。
+    role 讀 D 欄，空白（舊列）一律是 user。
+    time_cell 是 A 欄原值（寫入時是台北「YYYY-MM-DD HH:MM」，讀回來可能是顯示格式）。
     訊息欄是空的列不會出現在清單裡，但仍佔一個列號（watermark 是列號，不能用筆數去推）。
     """
     start = watermark + 1
-    rows = _values_get(f"{LOG_TAB}!A{start}:C{start + limit - 1}")
+    rows = _values_get(f"{LOG_TAB}!A{start}:D{start + limit - 1}")
     out = []
     for i, r in enumerate(rows):
         if len(r) >= 3:
-            out.append((start + i, r[1], r[2]))
+            out.append((start + i, r[1], r[2], r[0], _role_of(r)))
     return out, len(rows)
 
 
 def fetch_tail(watermark: int, limit: int = MAX_TAIL_READ) -> list:
     """watermark 之後的原文，回傳 [(member, message), ...]"""
-    return [(n, m) for _, n, m in _fetch_rows(watermark, limit)[0]]
+    return [(n, m) for _, n, m, _t, _r in _fetch_rows(watermark, limit)[0]]
 
 
 def _fetch_recent(watermark: int, want: int = CONTEXT_TAIL_LINES) -> list:
-    """watermark 之後「最新」的 want 則原文，回傳 [(member, message), ...]"""
+    """watermark 之後「最新」的 want 則原文，回傳 [(member, message, time_cell, role), ...]"""
     rows, n_read = _fetch_rows(watermark)
     if n_read >= MAX_TAIL_READ:
         # 一次讀滿＝後面可能還有；這批的最後幾列不是最新的，改從整張表的尾端讀
         total = len(_values_get(f"{LOG_TAB}!A:A"))  # 含表頭
         start = max(watermark + 1, total - want + 1)
         rows, _ = _fetch_rows(start - 1)
-    return [(n, m) for _, n, m in rows[-want:]]
+    return [(n, m, t, r) for _, n, m, t, r in rows[-want:]]
 
 
 # ─── Read path：給 handle_mention 用 ──────────────────────
 
+def _stamp(cell) -> str:
+    """A 欄時間 → 「12/13 18:19 」；認不得回空字串（不能因為格式怪就整段壞掉）。"""
+    if not cell:
+        return ""
+    try:
+        from goal_tracker import parse_sheet_datetime
+        dt = parse_sheet_datetime(cell)
+    except Exception:
+        dt = None
+    return f"[{dt.month}/{dt.day} {dt:%H:%M}] " if dt else ""
+
+
+def _role_of(row) -> str:
+    """D 欄 → user/bot。舊列沒有 D、或填了認不得的值，都當 user。"""
+    v = str(row[3]).strip().lower() if len(row) > 3 and row[3] is not None else ""
+    return ROLE_BOT if v == ROLE_BOT else ROLE_USER
+
+
 def _fmt(lines) -> str:
-    return "\n".join(f"{n}：{str(m)[:MSG_CLIP]}" for n, m in lines)
+    """(member, message[, time_cell[, role]])。有時間就帶上，
+    LLM 才分得出「剛剛」和「三天前」的對話（12/14 診斷：原本時間欄整個被丟掉）。
+    role=bot 的列標成「小棉襖（你）」，讓模型知道那是自己說過的話。"""
+    out = []
+    for item in lines:
+        n, m = item[0], item[1]
+        t = _stamp(item[2]) if len(item) > 2 else ""
+        if len(item) > 3 and item[3] == ROLE_BOT:
+            n = f"{BOT_MEMBER}（你）"
+        out.append(f"{t}{n}：{str(m)[:MSG_CLIP]}")
+    return "\n".join(out)
 
 
 def build_context() -> str:
@@ -224,7 +260,8 @@ def build_context() -> str:
         if st["summary"]:
             parts.append("【較早的對話摘要】\n" + st["summary"])
         if tail:
-            parts.append("【最近聊天記錄】\n" + _fmt(tail))
+            parts.append("【最近聊天記錄】\n"  # 這個表頭 api_helpers._TAIL_HEADER 要對得上
+                          + _fmt(tail))
         return "\n\n".join(parts)
     except Exception as exc:
         logger.warning("memory_store.build_context fallback to local: %s", exc)
@@ -251,6 +288,8 @@ def _build_prompt(old_summary: str, lines: list) -> str:
         "請把【舊摘要】和【新對話】合併成一份新的記憶摘要，繁體中文，條列式，"
         "600 字以內。保留：誰做了什麼、計畫與決定、每個人的近況／喜好／困擾、"
         "重要的人名與日期、群組內的梗。刪掉：寒暄、重複、指令操作。"
+        "每則對話前面的方括號是台北時間；對話裡的「今天、明天、下週六」一律換成實際日期"
+        "（例如「12/20 聚餐」），已經過去的計畫要寫成過去式，不要讓摘要裡留著沒有日期的「明天」。"
         "只輸出摘要本身，不要加前言。\n\n"
         f"【舊摘要】\n{old_summary or '（無）'}\n\n"
         f"【新對話】\n{_fmt(lines)}"
@@ -261,11 +300,12 @@ def _pick_batch(old_summary: str, rows: list) -> list:
     """從 rows 前面取一批，讓整個 prompt 不超過字數上限（至少 1 列）。"""
     budget = MAX_BATCH_CHARS - len(old_summary) - 400
     picked, used = [], 0
-    for n, m in rows[:MAX_BATCH_ROWS]:
-        cost = len(n) + min(len(str(m)), MSG_CLIP) + 2
+    for item in rows[:MAX_BATCH_ROWS]:
+        n, m = item[0], item[1]
+        cost = len(n) + min(len(str(m)), MSG_CLIP) + 2 + (15 if len(item) > 2 else 0)
         if picked and used + cost > budget:
             break
-        picked.append((n, m))
+        picked.append(item)
         used += cost
     return picked
 
@@ -286,7 +326,7 @@ def compact_if_needed(llm=None) -> str:
             if len(rows) <= THRESHOLD:
                 break
             candidates = rows[: len(rows) - KEEP_RECENT]
-            batch = _pick_batch(st["summary"], [(n, m) for _, n, m in candidates])
+            batch = _pick_batch(st["summary"], [(n, m, t, r) for _, n, m, t, r in candidates])
             if not batch:
                 break
             # 新 watermark = 這批最後一則所在的列號（中間有空列時，筆數會比列數少）
@@ -336,18 +376,38 @@ def _on_fail(detail: str, status: str = "llm_failed") -> str:
     return status
 
 
-def _append_log(member: str, text: str) -> bool:
+_role_header = {"checked": False}
+_role_header_lock = threading.Lock()
+
+
+def _ensure_role_header() -> None:
+    """D1 沒有表頭才補「角色」；只寫 D1 這一格，其他列一律不碰。每個程序只檢查一次。"""
+    with _role_header_lock:
+        if _role_header["checked"]:
+            return
+        try:
+            cur = _values_get(f"{LOG_TAB}!D1")
+            if not (cur and cur[0] and str(cur[0][0]).strip()):
+                _values_update(f"{LOG_TAB}!D1", [[ROLE_HEADER]])
+                logger.info("memory_store: added %s header to %s!D1", ROLE_HEADER, LOG_TAB)
+            _role_header["checked"] = True
+        except Exception as exc:  # 表頭補不上不影響寫入原文，下次再試
+            logger.warning("memory_store: ensure role header failed: %s", type(exc).__name__)
+
+
+def _append_log(member: str, text: str, role: str = ROLE_USER) -> bool:
     """
-    把一則原文寫進「聊天記錄」。成功回 True；沒設定試算表或重試後仍失敗回 False。
+    把一則原文寫進「聊天記錄」A:D（D＝角色）。成功回 True；沒設定試算表或重試後仍失敗回 False。
     不用 goal_tracker.log_chat_message：它會把寫入失敗吞掉，這則訊息就靜靜不見了。
     """
     sid = _sheet_id()
     if not sid:
         return False
     from shared.sheets_safe import safe_cell
+    _ensure_role_header()
     url = (f"https://sheets.googleapis.com/v4/spreadsheets/{sid}"
-           f"/values/{LOG_TAB}!A:C:append?valueInputOption=USER_ENTERED")
-    values = [[_now_str(), safe_cell(member), safe_cell(text)]]
+           f"/values/{LOG_TAB}!A:D:append?valueInputOption=USER_ENTERED")
+    values = [[_now_str(), safe_cell(member), safe_cell(text), role]]
     detail = ""
     for attempt in range(len(APPEND_RETRY_WAITS) + 1):
         try:
@@ -390,3 +450,15 @@ def log_and_compact(member: str, text: str) -> None:
             compact_if_needed()
         except Exception as exc:
             logger.warning("memory_store.log_and_compact: %s", exc)
+
+
+def log_bot_reply(text: str) -> None:
+    """小棉襖自己的對話回覆也寫進聊天記錄（D＝bot），下次 @ 時模型看得到自己說過什麼。
+    在背景 thread 呼叫；失敗只記 log。不觸發 compact（compact 由使用者訊息帶動）。"""
+    text = (text or "").strip()
+    if not text:
+        return
+    try:
+        _append_log(BOT_MEMBER, text[:MSG_CLIP * 2], role=ROLE_BOT)
+    except Exception as exc:
+        logger.warning("memory_store.log_bot_reply: %s", type(exc).__name__)
